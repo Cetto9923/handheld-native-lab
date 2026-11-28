@@ -365,6 +365,12 @@ def main():
                                     'tests/native/test_api_breadcrumb.py'])
     run('vivo-indexed-fallback-contract', [sys.executable,
                                            'tests/native/test_vivo_indexed_fallback.py'])
+    run('indirect-template-freshness-contract', [sys.executable,
+                                                 'tests/native/test_indirect_template_freshness.py'])
+    run('epoch-prefix-contract', [sys.executable,
+                                  'tests/native/test_epoch_prefix_contract.py'])
+    run('eqalways-contract', [sys.executable,
+                              'tests/native/test_eqalways_contract.py'])
     run('arsenal-interface-contract', [sys.executable, '-m', 'unittest',
                                        'tests.native.test_arsenal_interface'])
     run('apk-warm-seed-contract', [sys.executable, '-m', 'unittest',

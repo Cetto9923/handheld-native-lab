@@ -1050,7 +1050,14 @@ struct EpochQuery {const void *slot;VkQueryPool pool;uint32_t index;uint64_t val
 // incrementally: known prefix and folded prefix sum advance once, consumed entries are dropped (C103).
 struct EpochState{std::deque<EpochQuery> q;uint64_t base=0,known_upto=0,summed_upto=0,sum=0;uint64_t size()const{return base+q.size();}
     void advance_known(){while(known_upto<size() && q[known_upto-base].known)++known_upto;}
-    uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size()){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
+    // Fold only results that have arrived. A query enters with value=0/known=false and is filled
+    // in when its pool readback lands; folding an unknown entry would add that placeholder and,
+    // because summed_upto moves past it, the real value would never be added afterwards. The game
+    // culls a draw when the samples-passed count looks too small, so an undercount shows up as
+    // whole draws vanishing on some frames while the draw list itself is unchanged.
+    uint64_t prefix(uint64_t count){while(summed_upto<count && summed_upto<size() && q[summed_upto-base].known){sum+=q[summed_upto-base].value;++summed_upto;}return sum;}
+    // Retire every entry below the folded frontier. Called after prefix(), so the frontier only
+    // moves over results that are already in the sum.
     void trim(){while(base<summed_upto && !q.empty()){q.pop_front();++base;}}};
 uint64_t counter_epoch=0;std::map<uint64_t,EpochState> epochs;
 // V14: the interval index needs a stable id per report. Ids are handed out in
@@ -1102,6 +1109,30 @@ bool indirect_proof_enabled=false,indirect_diag_enabled=false,gpu_indexed_enable
 // 2 = as 1, and a template from an older recording slot is accepted when its copy was made with its dispatch,
 // 3 = only a template from the current recording slot is accepted.
 int indirect_mode=0;
+// Rejecting an in-flight producer sends the draw down the CPU index path, which
+// reads guest memory and synchronises. That is the correct answer for a stale
+// template, but it is also the expensive one, so it stays switchable live
+// (gfx-live-set "tmplfresh=0") to compare both answers in one session.
+//
+// NOTE (2026-11-28): on the Honor airship, gfx-sem-chain is 1 (device log), so
+// an older slot's submits have already signalled and its rows are not stale.
+// This guard therefore does not explain the wing-halo flicker there; it stays
+// because it is right on its own terms and is off-switchable for measurement.
+bool tmpl_freshness_enabled=true;
+// Diagnostic (live-set "eqalways=1"): treat every no-depth-write EQUAL comparison as ALWAYS.
+// Locates depth-equality failures; changes the picture, so it never ships as a fix.
+bool eq_always_diagnostic=false;
+// Diagnostic (live-set "supportprobe=1"): log the projection scalars the shared support block
+// carries, once per distinct viewport, together with the present number.
+//
+// Why: xbg_support_defaults stores 1/w and 1/h (float reciprocals) and every draw that binds the
+// support block is transformed with them. support_block() caches per (viewport.width, height), so
+// if the viewport shifts by a pixel the whole cached block is rebuilt and every such draw moves
+// together -- which is what a whole-region, brightness-preserving jump looks like. One pixel of
+// viewport is half a pixel of vertex movement at the edge, the same order as the measured 1-3 px.
+// Logging the scalars on every viewport change says directly whether the two states disagree.
+bool support_probe_enabled=false;
+uint64_t eq_always_hits=0;
 // Per-frame indirect draw probe (marker gfx-indirect-probe): a CSV with the shader pair, the template row and the arguments the
 // owned copy holds. It is buffered and flushed in batches, so unlike per-draw logging it does not change the frame cadence.
 bool indirect_probe=false;FILE *indirect_probe_file=nullptr;
@@ -1236,7 +1267,7 @@ bool indirect_cpu_clean(uint64_t address,uint64_t bytes){
     if(!address || !bytes || address+bytes<address)return false;
     if(!wb_interval_verify_enabled){
         const bool wb_clean=pending_writebacks.empty() || pending_wb_outside(address,bytes) || (pending_wb_span_count<=128 && xbg_wb_range_valid(address,bytes) && !pending_wb_spans_any(address,bytes));
-        const bool rep_clean=pending_reports.empty() || (xbg_wb_range_valid(address,bytes) && (address>=pending_rep_hi || address+bytes<=pending_rep_lo)) || (!rep_interval_mirrored && pending_reports.size()<=64 ? [&]{for(auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData)))return false;return true;}() : (rep_interval_index.usable()?!rep_interval_index.any(address,bytes):[&]{for(auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData)))return false;return true;}()));
+        const bool rep_clean=pending_reports.empty() || (xbg_wb_range_valid(address,bytes) && (address>=pending_rep_hi || address+bytes<=pending_rep_lo)) || (!rep_interval_mirrored ? [&]{for(auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData)))return false;return true;}() : (rep_interval_index.usable()?!rep_interval_index.any(address,bytes):[&]{for(auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData)))return false;return true;}()));
         if(wb_clean && rep_clean)return true;
     }
     // V14: the index answers the same question as the scans below. The
@@ -1260,6 +1291,13 @@ bool indirect_cpu_clean(uint64_t address,uint64_t bytes){
 // belongs to an earlier recording slot is not authoritative for the slot that
 // is recording now.
 static bool xbg_writeback_is_current_slot(const void *slot);
+// A template's arguments are only usable when its producer slot's GPU work has
+// actually reached the copy: the copy in capture_indirect_args reads the result
+// through pending_view, and a slot that has already retired may still be in
+// flight. The slot that is recording now is always safe (its work is ordered
+// ahead of this copy); any other slot is safe only while it has not been
+// submitted, or once its fence has signalled.
+static bool xbg_writeback_slot_resolved(const void *slot);
 bool find_indirect_template(uint64_t address,XbgIndirectTemplateRow &row,std::shared_ptr<IndirectTemplateBatch> *batch=nullptr){
     CPU_SCOPE(SubFindTemplate);
     ++nvn_find_calls;
@@ -1281,8 +1319,18 @@ bool find_indirect_template(uint64_t address,XbgIndirectTemplateRow &row,std::sh
         // Serving that older template draws with a stale instance count, which
         // shows as a halo that alternates between two states frame by frame.
         if(address<w->addr || address+20>w->addr+w->bytes || !w->indirect){++nvn_find_reason[2];return false;}
-        if(indirect_mode==3){if(!xbg_writeback_is_current_slot(w->slot)){++nvn_find_reason[3];return false;}}
-        else if(indirect_mode==2){if(!xbg_writeback_is_current_slot(w->slot)&&!(w->indirect&&w->indirect->owned)){++nvn_find_reason[3];return false;}}
+        // The template rows below are only metadata; the arguments themselves
+        // are copied later through pending_view. Serving rows from a producer
+        // whose GPU result is still in flight draws with the instance counts of
+        // the previous producer of the same range, which shows as a halo that
+        // alternates between two states frame by frame. This used to be checked
+        // only in modes 2 and 3, so the default mode 0 served exactly that stale
+        // row. Mode 2 already copied the arguments when its dispatch ran
+        // (w->indirect->owned), so its freshness is settled there and needs no
+        // further wait; every other case waits for the producer slot.
+        const bool copied_with_dispatch = w->indirect && w->indirect->owned;
+        if(tmpl_freshness_enabled && !copied_with_dispatch && !xbg_writeback_slot_resolved(w->slot)){++nvn_find_reason[3];return false;}
+        if(indirect_mode==3 && !xbg_writeback_is_current_slot(w->slot)){++nvn_find_reason[3];return false;}
         had_indirect=true;
         const auto &rows=w->indirect->rows;auto it=std::lower_bound(rows.begin(),rows.end(),address,[](const XbgIndirectTemplateRow &a,uint64_t b){return a.address<b;});
         if(it==rows.end() || it->address!=address){++nvn_find_reason[4];return false;}
@@ -1472,6 +1520,39 @@ void arena_life_report(){
 }
 
 static bool xbg_writeback_is_current_slot(const void *slot){return slot==&slots[slot_index];}
+// Per-slot fence answers for xbg_writeback_slot_resolved, one per submission.
+// The stamp starts at UINT64_MAX so the first lookup (submission 0) queries.
+static uint64_t fence_resolved_stamp[kMaxSlots];
+static bool fence_resolved[kMaxSlots]={};
+static const bool fence_resolved_init=[]{
+    for(auto &v:fence_resolved_stamp)v=~uint64_t(0);
+    return true;
+}();
+// True when a writeback's producer slot can hand out its arguments now: the slot
+// recording this submission is always ordered ahead, a slot that has not been
+// submitted has no GPU work in flight, and a submitted slot counts only once its
+// fence has signalled. A slot that was submitted and has not signalled is
+// skipped, so the caller keeps looking for an older resolved producer or falls
+// back to the CPU index path instead of drawing with in-flight arguments.
+static bool xbg_writeback_slot_resolved(const void *slot){
+    if(!slot)return false;
+    if(slot==&slots[slot_index])return true;
+    const Slot *s=static_cast<const Slot*>(slot);
+    if(!s->pending)return true;              // never submitted: nothing in flight
+    if(!s->fence)return false;
+    // The lookup runs once per indexed draw (~1.5k a frame here), and a fence
+    // query per draw would cost more than the scan it guards. One answer per
+    // slot per submission is enough: a slot's fence cannot go back to
+    // unsignalled, and poll_retire has already been through the older slots by
+    // the time the first indexed draw of this submission runs.
+    const unsigned i=unsigned(s-slots);
+    if(i>=kMaxSlots)return false;
+    if(fence_resolved_stamp[i]==stats.submissions)return fence_resolved[i];
+    fence_resolved_stamp[i]=stats.submissions;
+    const bool done=vkGetFenceStatus(cfg.device,s->fence)==VK_SUCCESS;
+    fence_resolved[i]=done;
+    return done;
+}
 
 VkSemaphore submit_semaphores[kMaxSlots]={};
 bool submit_sem_signaled[kMaxSlots]={};
@@ -1760,6 +1841,7 @@ struct Perf {
     uint64_t frames=0,submits=0,waits=0,sync_writeback=0,sync_readback=0,sync_query=0,sync_other=0,gpu_ns=0,gpu_samples=0,
         submit_cpu_ns=0,present_cpu_ns=0,passes=0,draws=0,dispatches=0,snapshot_hits=0,snapshot_misses=0,pending_views=0,access_by[12]={},folded_clears=0,why_wait=0,why_poll=0,why_access=0,why_cmdwait=0,why_finish=0,why_slot=0,snapshot_bytes=0,arena_peak=0,window_start=0,ops=0,
         render_cond_ops=0,render_cond_skips=0,render_cond_force_off=0,draws_skipped_cond=0,
+        occ_reports_zero=0,occ_reports_nonzero=0,occ_samples_zero_draws=0,
         readback_targeted=0,readback_no_wait=0,readback_fallback=0,readback_inflight=0,sync_drain=0,
         clear_coverage_misses=0,clear_coverage_legacy=0;
     uint64_t bc_upload_calls=0,bc_upload_source_bytes=0,bc_upload_decoded_bytes=0,bc_upload_decode_ns=0;
@@ -2363,7 +2445,7 @@ void perf_frame(){
      if(n){uint64_t mn=UINT64_MAX,mx=0;for(auto &w:pending_writebacks){if(w.addr<mn)mn=w.addr;uint64_t e=w.addr+w.bytes;if(e>mx)mx=e;}nvn_wb_min_addr=mn;nvn_wb_max_end=mx;}}
     // V14: a cheap always-on guard. The index must hold exactly the live entries;
     // a mutation site that was not mirrored shows up here as a size difference.
-    if(wb_interval_index.usable() && (wb_interval_index.size()!=pending_writebacks.size() || ((rep_interval_mirrored||wb_interval_verify_enabled) && rep_interval_index.usable() && rep_interval_index.size()!=pending_reports.size())))++wb_interval_size_mismatch;
+    if(wb_interval_index.usable() && (wb_interval_index.size()!=pending_writebacks.size() || (rep_interval_mirrored && rep_interval_index.usable() && rep_interval_index.size()!=pending_reports.size())))++wb_interval_size_mismatch;
     // V14: the verification mode rebuilds the index from the list every frame and
     // compares it with the incrementally maintained one, so a missed mutation
     // site cannot hide behind a query answer that happens to agree.
@@ -2371,7 +2453,7 @@ void perf_frame(){
         XbgIntervalIndex check_wb,check_rep;
         for(auto &w:pending_writebacks)check_wb.insert(w.version,w.addr,w.bytes);
         for(auto &r:pending_reports)check_rep.insert(r.id,r.addr,sizeof(NVNcounterData));
-        if(!check_wb.same_contents(wb_interval_index)||!check_rep.same_contents(rep_interval_index))++wb_interval_verify_rebuild_mismatch;
+        if(!check_wb.same_contents(wb_interval_index)||(rep_interval_mirrored && !check_rep.same_contents(rep_interval_index)))++wb_interval_verify_rebuild_mismatch;
     }
     if(!perf.window_start){perf.window_start=now;perf.frames=0;return;}
     if(++perf.frames<60)return;
@@ -2456,7 +2538,7 @@ void perf_frame(){
      xbg_logf("NVN PERF binds set_binds=%.1f offsets_per_bind=%.1f offsets_only=%.1f changed n1=%.1f n2=%.1f n3=%.1f n4+=%.1f at=%s",set_binds/f,set_binds?double(set_bind_offsets)/double(set_binds):0.0,set_binds_offsets_only/f,offset_changes[1]/f,offset_changes[2]/f,offset_changes[3]/f,(offset_changes[4]+offset_changes[5]+offset_changes[6]+offset_changes[7]+offset_changes[8]+offset_changes[9])/f,top);}
     set_binds=set_bind_offsets=set_binds_offsets_only=0;for(auto &x:offset_changes)x=0;for(auto &x:offset_changed_at)x=0;xmemo_hits=0;
     {void perf_structure_sizes(double frames);perf_structure_sizes(f);}xbg_logf("NVN PERF noload_passes_per_frame=%.2f img_cache_hits=%.1f misses=%.1f why=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f",noload_passes/f,img_cache_hits/f,img_cache_misses/f,noload_why[0]/f,noload_why[1]/f,noload_why[2]/f,noload_why[3]/f,noload_why[4]/f,noload_why[5]/f,noload_why[6]/f,noload_why[7]/f);for(auto &w:noload_why)w=0;noload_passes=0;img_cache_hits=img_cache_misses=0;xbg_logf("NVN PERF nvnapi rec_ms=%.3f rec_calls=%.1f rec_mean_ns=%.1f bind_ms=%.3f bind_calls=%.1f bind_mean_ns=%.1f",nvn_cb_api_ns/1e6/f,nvn_cb_api_calls/f,nvn_cb_api_samples?double(nvn_cb_api_ns)/double(nvn_cb_api_samples):0.0,nvn_cb_api_bind_ns/1e6/f,nvn_cb_api_bind_calls/f,nvn_cb_api_bind_samples?double(nvn_cb_api_bind_ns)/double(nvn_cb_api_bind_samples):0.0);nvn_cb_api_calls=nvn_cb_api_samples=nvn_cb_api_ns=0;nvn_cb_api_bind_calls=nvn_cb_api_bind_samples=nvn_cb_api_bind_ns=0;xbg_logf("NVN PERF %s normalization=%s memo_key=%.2f tmpl_update=%.2f alloc=%.2f setkey=%.2f build=%.2f hit_total=%.2f",perf_normalizable?"desc_ms_per_frame":"desc_ms_window_total",perf_normalizable?"sampled_frames":"unavailable/mixed",desc_ns[0]/1e6/desc_divisor,desc_ns[1]/1e6/desc_divisor,desc_ns[2]/1e6/desc_divisor,desc_ns[3]/1e6/desc_divisor,desc_ns[4]/1e6/desc_divisor,desc_ns[5]/1e6/desc_divisor);for(auto &x:desc_ns)x=0;perf_bounded_contaminated=timing_active;template_updates=plain_updates=0;set_cache_hits=set_cache_misses=set_cache_fresh_skips=set_cache_experiment_skips=0;
-    xbg_logf("NVN PERF async=%d drains=%.2f drain_ms=%.2f pace_ms=%.2f waits=%.2f coalesced=%.1f",int(gfx_async),gfx_drain_calls.exchange(0)/f,gfx_drain_ns.exchange(0)/1e6/f,gfx_pace_ns.exchange(0)/1e6/f,gfx_wait_calls.exchange(0)/f,flush_coalesced_skips/f);flush_coalesced_skips=0;xbg_logf("NVN PERF events defer=%d deferred=%.2f cpu_reads_pending=%llu epochs=%zu reports=%zu targeted=%llu slots=%llu fallback=%llu",int(defer_events),events_deferred/f,(unsigned long long)event_reads,epochs.size(),pending_reports.size(),(unsigned long long)event_targeted,(unsigned long long)event_slots_targeted,(unsigned long long)event_fallback);xbg_logf("NVN PERF render_cond enabled=%d ops=%.2f skips=%.2f force_off=%.2f draws_skipped=%.2f",int(render_cond_enabled),perf.render_cond_ops/f,perf.render_cond_skips/f,perf.render_cond_force_off/f,perf.draws_skipped_cond/f);perf.render_cond_ops=perf.render_cond_skips=perf.render_cond_force_off=perf.draws_skipped_cond=0;xbg_logf("NVN PERF dispatch indirect=%.1f gpu=%.1f cpu_fallback=%.1f cpu_zero=%.1f cpu_xyz=%lld/%lld/%lld",disp_indirect_total/f,disp_gpu_indirect/f,disp_cpu_fallback/f,disp_cpu_zero/f,(long long)disp_cpu_xyz[0],(long long)disp_cpu_xyz[1],(long long)disp_cpu_xyz[2]);disp_indirect_total=disp_gpu_indirect=disp_cpu_fallback=disp_cpu_zero=0;disp_cpu_xyz[0]=disp_cpu_xyz[1]=disp_cpu_xyz[2]=0;if(evguard::enabled){Dl_info di{};uintptr_t pc=evguard::last_pc.load();const char *mod=pc && dladdr(reinterpret_cast<void*>(pc),&di) && di.dli_fname?di.dli_fname:"?";xbg_logf("NVN PERF evguard guards=%llu exact=%llu other=%llu writes=%llu last_addr=%#llx last_pc=%#llx in %s",(unsigned long long)evguard::guards.load(),(unsigned long long)evguard::exact.load(),(unsigned long long)evguard::other.load(),(unsigned long long)evguard::writes.load(),(unsigned long long)evguard::last_addr.load(),(unsigned long long)pc,mod);
+    xbg_logf("NVN PERF async=%d drains=%.2f drain_ms=%.2f pace_ms=%.2f waits=%.2f coalesced=%.1f",int(gfx_async),gfx_drain_calls.exchange(0)/f,gfx_drain_ns.exchange(0)/1e6/f,gfx_pace_ns.exchange(0)/1e6/f,gfx_wait_calls.exchange(0)/f,flush_coalesced_skips/f);flush_coalesced_skips=0;xbg_logf("NVN PERF events defer=%d deferred=%.2f cpu_reads_pending=%llu epochs=%zu reports=%zu targeted=%llu slots=%llu fallback=%llu",int(defer_events),events_deferred/f,(unsigned long long)event_reads,epochs.size(),pending_reports.size(),(unsigned long long)event_targeted,(unsigned long long)event_slots_targeted,(unsigned long long)event_fallback);xbg_logf("NVN PERF render_cond enabled=%d ops=%.2f skips=%.2f force_off=%.2f draws_skipped=%.2f",int(render_cond_enabled),perf.render_cond_ops/f,perf.render_cond_skips/f,perf.render_cond_force_off/f,perf.draws_skipped_cond/f);perf.render_cond_ops=perf.render_cond_skips=perf.render_cond_force_off=perf.draws_skipped_cond=0;xbg_logf("NVN PERF occ_reports zero=%.2f nonzero=%.2f guest_saw_zero=%.2f force_visible=%d",perf.occ_reports_zero/f,perf.occ_reports_nonzero/f,perf.occ_samples_zero_draws/f,int(occlusion_force_visible));perf.occ_reports_zero=perf.occ_reports_nonzero=perf.occ_samples_zero_draws=0;xbg_logf("NVN PERF eqalways on=%d pipelines=%llu",int(eq_always_diagnostic),(unsigned long long)eq_always_hits);xbg_logf("NVN PERF dispatch indirect=%.1f gpu=%.1f cpu_fallback=%.1f cpu_zero=%.1f cpu_xyz=%lld/%lld/%lld",disp_indirect_total/f,disp_gpu_indirect/f,disp_cpu_fallback/f,disp_cpu_zero/f,(long long)disp_cpu_xyz[0],(long long)disp_cpu_xyz[1],(long long)disp_cpu_xyz[2]);disp_indirect_total=disp_gpu_indirect=disp_cpu_fallback=disp_cpu_zero=0;disp_cpu_xyz[0]=disp_cpu_xyz[1]=disp_cpu_xyz[2]=0;if(evguard::enabled){Dl_info di{};uintptr_t pc=evguard::last_pc.load();const char *mod=pc && dladdr(reinterpret_cast<void*>(pc),&di) && di.dli_fname?di.dli_fname:"?";xbg_logf("NVN PERF evguard guards=%llu exact=%llu other=%llu writes=%llu last_addr=%#llx last_pc=%#llx in %s",(unsigned long long)evguard::guards.load(),(unsigned long long)evguard::exact.load(),(unsigned long long)evguard::other.load(),(unsigned long long)evguard::writes.load(),(unsigned long long)evguard::last_addr.load(),(unsigned long long)pc,mod);
      xbg_logf("NVN PERF evguard engine_opens=%llu recloses=%llu",(unsigned long long)evguard::engine_opens.load(),(unsigned long long)evguard::recloses.load());
      xbg_logf("NVN PERF evguard last word=%#llx x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx",(unsigned long long)evguard::last_word.load(),(unsigned long long)evguard::last_x[0].load(),(unsigned long long)evguard::last_x[1].load(),(unsigned long long)evguard::last_x[2].load(),(unsigned long long)evguard::last_x[3].load(),(unsigned long long)evguard::last_x[4].load(),(unsigned long long)evguard::last_x[5].load());
      for(int i=0;i<8;i++){uintptr_t lr=evguard::callers[i].load();if(!lr)break;Dl_info li{};const char *lm="?",*ls="?";uintptr_t base=0,sym=0;
@@ -2895,7 +2977,10 @@ inline bool pending_rep_may_overlap(uint64_t address,uint64_t bytes){
     if(pending_reports.empty())return false;
     if(!wb_interval_verify_enabled){
         if(xbg_wb_range_valid(address,bytes) && (address>=pending_rep_hi || address+bytes<=pending_rep_lo))return false;
-        if(!rep_interval_mirrored && pending_reports.size()<=64){
+        // The index now mirrors every report, so it may answer for any size. It is
+        // only trusted while rep_interval_mirrored says it really holds this list;
+        // otherwise the scan below is the answer.
+        if(!rep_interval_mirrored){
             for(const auto &r:pending_reports)if(xbg_wb_overlaps(address,bytes,r.addr,sizeof(NVNcounterData)))return true;
             return false;
         }
@@ -3785,6 +3870,14 @@ void write_report(const PendingReport &r){
     uint64_t value=r.ts_value;if(timestamp_bits<64)value&=(uint64_t(1)<<timestamp_bits)-1;
     uint64_t reported_samples=samples;
     if(r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED){
+        // Count what the guest is actually told. A zero handed to the guest without the
+        // force-visible override makes the game cull that draw and keep the previous frame's
+        // picture, which is indistinguishable from a flicker in the captured frames. Tracking
+        // zeros separately from non-zeros shows whether that path is being taken at all; the
+        // old counters (samples_reports/samples_reported) cannot, because a zero and a small
+        // non-zero both just add to the sum.
+        if(samples==0)++perf.occ_reports_zero;else ++perf.occ_reports_nonzero;
+        if(reported_samples==0)++perf.occ_samples_zero_draws;
         if(occlusion_force_visible && reported_samples==0){
             reported_samples=1000;
             static uint64_t forced_count=0;
@@ -3806,7 +3899,9 @@ void resolve_known_reports(){
         if(rep_interval_mirrored || wb_interval_verify_enabled)for(size_t i=0;i<done;i++)rep_interval_index.erase(pending_reports[i].id,pending_reports[i].addr,sizeof(NVNcounterData));
         pending_reports.erase(pending_reports.begin(),pending_reports.begin()+done);
         recompute_pending_rep_bounds();
-        if(pending_reports.empty() && rep_interval_mirrored){rep_interval_mirrored=false;rep_interval_index.clear();}
+        // The flag and the index must move together: clearing the index while the
+        // flag still says "mirrored" makes every later lookup read an empty index.
+        if(pending_reports.empty()){rep_interval_index.clear();rep_interval_mirrored=false;}
     }
     // Fold known queries into the running sum up to the earliest count still needed by a pending report, then drop them.
     for(auto &e:epochs){uint64_t limit=e.second.known_upto;for(auto &r:pending_reports)if(r.epoch==e.first)limit=std::min<uint64_t>(limit,r.count);e.second.prefix(limit);e.second.trim();}
@@ -6902,6 +6997,13 @@ Buffer &support_block(){
     static float last_w=-1.0f,last_h=-1.0f;static Buffer *last_buf=nullptr;
     const float vw=state.viewport.width,vh=state.viewport.height;
     if(__builtin_expect(last_buf!=nullptr && !support_static.empty() && vw==last_w && vh==last_h,1))return *last_buf;
+    // A miss here means the viewport changed, which rebuilds the shared block and re-transforms every
+    // draw bound to it. That is exactly the moment a whole region would jump, so record it (with the
+    // present number) when the probe is on; the two states can then be compared by these numbers
+    // instead of by pixels.
+    if(support_probe_enabled)
+        xbg_logf("SUPPORTPROBE present=%llu vw=%.9g vh=%.9g invw=%.9g invh=%.9g cached=%zu",
+                 (unsigned long long)stats.presents.load(),vw,vh,1.0f/vw,1.0f/vh,support_static.size());
     size_t n=1392;auto k=std::make_pair(vw,vh);
     auto it=support_static.find(k);
     if(it!=support_static.end()){last_w=vw;last_h=vh;last_buf=&it->second;return it->second;}
@@ -6977,13 +7079,42 @@ void ubtrace_open(const std::string &path){
     if(fd<0)return;
     ubtrace.file=fdopen(fd,"wb");if(!ubtrace.file){close(fd);return;}
     setvbuf(ubtrace.file,nullptr,_IOFBF,1<<20);
-    fputs("frame,draw,vs,fs,stage,binding,element,source,offset,bytes,hash\n",ubtrace.file);
+    fputs("frame,draw,vs,fs,stage,binding,element,source,offset,bytes,hash,head\n",ubtrace.file);
     xbg_logf("UBTRACE open path=%s",path.c_str());
+}
+// Bytes of the binding, as hex, so two frames can be compared by VALUE and not only by whether
+// the digest differs. A digest answers "did it change"; the airship question is "by how much, and
+// in which slots", and a vertex transform array changes every frame by a little while the picture
+// only jumps on a few.
+//
+// Which bytes: the shader 00758c2888655e0b reads binding 42 only at vec4 slots 0-3, 64-66, 84-85
+// and 269 (taken from its SPIR-V). Sampling exactly those slots means a change anywhere the
+// shader can actually see is recorded, and a change in the other 260 slots is not. Slot 0 comes
+// first so the old fixed-width prefix is still there for anything that only wanted the head.
+static const unsigned ubtrace_probe_slots[]={0,1,2,3,64,65,66,84,85,269};
+inline std::string ubtrace_head(const void *data,size_t bytes){
+    if(!data||!bytes)return std::string();
+    const uint8_t *p=static_cast<const uint8_t *>(data);
+    std::string out;
+    out.reserve(sizeof(ubtrace_probe_slots)/sizeof(ubtrace_probe_slots[0])*32+8);
+    for(unsigned slot:ubtrace_probe_slots){
+        const size_t off=size_t(slot)*16;
+        if(off+16>bytes)continue;            // the binding covers fewer slots than the shader reads
+        char hex[33];
+        for(size_t i=0;i<16;i++)snprintf(hex+i*2,3,"%02x",p[off+i]);
+        if(!out.empty())out.push_back('|');
+        out.append(hex,32);
+    }
+    return out;
 }
 inline uint64_t ubtrace_hash(const void *data,size_t bytes){
     if(!data||!bytes)return 0;
     const uint8_t *p=static_cast<const uint8_t *>(data);uint64_t h=1469598103934665603ull;
-    size_t n=std::min<size_t>(bytes,4096);
+    // Hash the whole binding, not just the first 4096 bytes. A 4320-byte vertex transform array
+    // was being fingerprinted on 95% of its bytes, so a change confined to the tail -- the last
+    // bone or instance slots -- produced the same digest and read as "unchanged". The cap only
+    // exists to bound the per-binding cost, and the largest bindings here are a few tens of KiB.
+    size_t n=std::min<size_t>(bytes,65536);
     for(size_t i=0;i<n;i++)h=(h^p[i])*1099511628211ull;
     return h;
 }
@@ -6994,8 +7125,9 @@ void ubtrace_binding(const std::string &shader,unsigned stage,unsigned binding,u
     if(fr!=ubtrace.frame){ubtrace.frame=fr;ubtrace.draw=0;}
     const char *vs=state.shader[0]?state.shader[0]->key.c_str():"none";
     const char *fs=state.shader[4]?state.shader[4]->key.c_str():"none";
-    fprintf(ubtrace.file,"%llu,%u,%.16s,%.16s,%u,%u,%u,%u,%zu,%zu,%#llx\n",
-        (unsigned long long)fr,ubtrace.draw++,vs,fs,stage,binding,element,source,buffer_offset,copy,(unsigned long long)ubtrace_hash(data,copy));
+    const std::string head=ubtrace_head(data,copy);
+    fprintf(ubtrace.file,"%llu,%u,%.16s,%.16s,%u,%u,%u,%u,%zu,%zu,%#llx,%s\n",
+        (unsigned long long)fr,ubtrace.draw++,vs,fs,stage,binding,element,source,buffer_offset,copy,(unsigned long long)ubtrace_hash(data,copy),head.c_str());
     if(++ubtrace.rows%20000==0)fflush(ubtrace.file);
 }
 static VkBufferView resolve_texel_buffer_view(const Buffer &buf,VkDeviceSize buf_offset,uint64_t bytes,VkFormat tf,bool slot_local=false){
@@ -9598,6 +9730,14 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=p.samples;ms.alphaToCoverageEnable=state.ms.a2c;need(!state.ms.sl_en,"Custom sample locations unsupported");need(!state.ms.samples || state.ms.samples==uint32_t(p.samples),"NVN sample count differs from attachments");need(p.samples==VK_SAMPLE_COUNT_1_BIT || state.ms.enable,"Disabled multisampling on multisample target needs coverage emulation");
         ds={VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};ds.depthTestEnable=state.ds.dt;ds.depthWriteEnable=state.ds.dw;ds.depthCompareOp=VkCompareOp(state.ds.df-1);ds.stencilTestEnable=state.ds.st;ds.front=stencil(false);ds.back=stencil(true);ds.depthBoundsTestEnable=state.bounds.enable;ds.minDepthBounds=state.bounds.minimum;ds.maxDepthBounds=state.bounds.maximum;need(!ds.depthBoundsTestEnable || cfg.enabled_core.depthBounds,"Depth bounds feature disabled");
         if(spell_depth_diagnostic && ds.depthTestEnable && !ds.depthWriteEnable && ds.depthCompareOp==VK_COMPARE_OP_EQUAL){ds.depthCompareOp=VK_COMPARE_OP_ALWAYS;pipe_memo_valid=false;capture_log("PROBE_DIAG spell color depth comparison=ALWAYS");}
+        // eqalways: turn EVERY no-depth-write EQUAL comparison into ALWAYS, for the whole scene.
+        // An EQUAL test only passes when two passes compute the same depth bit for bit, so a
+        // one-ULP difference drops the whole draw and the frame keeps what was already there --
+        // a hard-edged patch that comes and goes, which is what the airship flicker looks like.
+        // The spell probe above does this for one hard-coded shader pair; this one is scene-wide
+        // so the same question can be asked about the airship. Diagnostic only: ALWAYS changes
+        // what is drawn, so it can locate the cause but can never ship as the fix.
+        if(eq_always_diagnostic && ds.depthTestEnable && !ds.depthWriteEnable && ds.depthCompareOp==VK_COMPARE_OP_EQUAL){ds.depthCompareOp=VK_COMPARE_OP_ALWAYS;pipe_memo_valid=false;++eq_always_hits;}
         if(spell_cull_diagnostic && !ds.depthWriteEnable){rs.cullMode=VK_CULL_MODE_NONE;pipe_memo_valid=false;capture_log("PROBE_DIAG spell color culling=NONE");}
         if(spell_no_tests_diagnostic && !ds.depthWriteEnable){ds.depthTestEnable=VK_FALSE;ds.depthWriteEnable=VK_FALSE;ds.stencilTestEnable=VK_FALSE;pipe_memo_valid=false;capture_log("PROBE_DIAG spell color depth/stencil tests=OFF");}
         if(spell_prepass_diagnostic && ds.depthWriteEnable){ds.depthWriteEnable=VK_FALSE;pipe_memo_valid=false;capture_log("PROBE_DIAG spell prepass depth writes=OFF");}
@@ -10747,6 +10887,26 @@ void trace_buffer_clear(const p_clear_buf &p){
     }
 }
 
+// A replaced writeback keeps its slot in the list only if that slot is already
+// the newest; otherwise it moves to the tail and takes the next version, so the
+// list stays ordered by version (pending_writeback_by_version binary-searches it)
+// and the replaced span becomes the newest writer for its range. The interval
+// index is updated here too, so the two never disagree. The contract fixture
+// compiles gpu_ordered_buffer_clear alone, so it supplies XBG_NO_INTERVAL_INDEX.
+#ifndef XBG_NO_INTERVAL_INDEX
+static void publish_replaced_writeback(std::vector<PendingWriteback> &list, PendingWriteback *producer) {
+    if (&list.back() != producer) {
+        const uint64_t old_version = producer->version;
+        PendingWriteback moved = std::move(*producer);
+        list.erase(list.begin() + (producer - list.data()));
+        list.push_back(std::move(moved));
+        wb_interval_index.erase(old_version, list.back().addr, list.back().bytes);
+    }
+    list.back().version = ++pending_writeback_version;
+    wb_interval_index.insert(list.back().version, list.back().addr, list.back().bytes);
+}
+#endif
+
 // The affected devices repeatedly clear a small range inside an in-flight
 // result. Move the complete result to a fresh span so recorded readers keep
 // their original input, while future reads see the clear and untouched bytes.
@@ -10819,7 +10979,22 @@ bool gpu_ordered_buffer_clear(const p_clear_buf &clear) {
     commands.finish();
     snapshot_invalidate(producer->addr, producer->bytes);
     producer->buffer = replacement;
-    producer->version = ++pending_writeback_version;
+    // pending_writebacks is ordered by version and looked up by binary search, so
+    // a version may not be reassigned in place: giving an older entry a newer
+    // version breaks that order and the lookup then misses a live entry, which
+    // makes pending_view refuse a read that a pending writeback does cover.
+    // Moving the entry to the tail keeps the order and makes it the newest writer,
+    // which is the semantics "the newest overlapping writeback wins" expects.
+#ifdef XBG_NO_INTERVAL_INDEX
+    if (&pending_writebacks.back() != producer) {
+        PendingWriteback moved = std::move(*producer);
+        pending_writebacks.erase(pending_writebacks.begin() + (producer - pending_writebacks.data()));
+        pending_writebacks.push_back(std::move(moved));
+    }
+    pending_writebacks.back().version = ++pending_writeback_version;
+#else
+    publish_replaced_writeback(pending_writebacks, producer);
+#endif
     ++perf.ordered_buffer_clears;
     return true;
 }
@@ -11625,10 +11800,13 @@ void execute(const uint8_t *pc,unsigned depth,uint64_t &budget){
                 Slot &ts=recording_slot();++ts.ops;++perf.ops;vkCmdWriteTimestamp(ts.cmd,ts_stage,r.ts,r.ts_index);
             }else{Commands c;timestamp_query(r.ts,r.ts_index,r.slot);vkCmdWriteTimestamp(c.command,ts_stage,r.ts,r.ts_index);c.finish();}
             pending_reports.push_back(r);note_pending_rep_range(r.addr,sizeof(NVNcounterData));
-            if(wb_interval_verify_enabled || pending_reports.size()>512){
-                if(!rep_interval_mirrored){for(size_t ri=0;ri+1<pending_reports.size();++ri)rep_interval_index.insert(pending_reports[ri].id,pending_reports[ri].addr,sizeof(NVNcounterData));rep_interval_mirrored=true;}
-                rep_interval_index.insert(r.id,r.addr,sizeof(NVNcounterData));
-            }else if(rep_interval_mirrored){rep_interval_index.insert(r.id,r.addr,sizeof(NVNcounterData));}
+            // Mirror every report into the interval index. It used to start only
+            // past 512 entries, which left it empty but usable() for the whole
+            // 65..512 range: a lookup then answered "nothing overlaps" for a range
+            // a pending report did cover. One O(log n) insert per report is far
+            // cheaper than the per-read scan that guarded against it.
+            rep_interval_index.insert(r.id,r.addr,sizeof(NVNcounterData));
+            rep_interval_mirrored=true;
             break;}
         default:xbg_fatalf("NVN opcode %u at %#llx not implemented",h.op,(unsigned long long)uintptr_t(pc));
         }
@@ -12348,6 +12526,13 @@ vkGetPhysicalDeviceProperties(cfg.physical,&properties);vkGetPhysicalDeviceMemor
     __system_property_get("ro.soc.model", soc_model);
     ordered_buffer_clear_enabled = ordered_clear_device(device_model, properties, soc_model);
     gfx_aff_prefer_big = (properties.vendorID == 0x13b5 && properties.deviceID == 0xb8a31030);
+    // The single-prime-core pin is the measured default on Adreno (it beats an
+    // unpinned thread by a third), but it was never compared against the big
+    // cluster: on this SoC that is four A720s at 2.80 GHz against one X4 at
+    // 3.01 GHz, and the system keeps narrowing the mask back to 0x7f (24
+    // reasserts in one session), so the pin fights the scheduler for the whole
+    // run. The comparison needs no new switch: gfx-live-set "gfxaffinity=big"
+    // already retargets a running session, and "gfxaffinity=prime" puts it back.
     log_write_sync = ordered_buffer_clear_enabled ||
                     (properties.vendorID == 0x5143 && properties.deviceID == 0x44050a31);
     const auto ram_snap = xbg_memory_pressure::read_snapshot();
@@ -12795,7 +12980,7 @@ static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::r
       if(m){char buf[256]={0};size_t n=fread(buf,1,sizeof(buf)-1,m);buf[n]=0;fclose(m);
        auto off=[&](const char *tok,bool &flag){if(flag && strstr(buf,tok)){flag=false;xbg_logf("LIVE-OFF %s at present %llu",tok,(unsigned long long)pr);}};
        off("bindcache",bind_cache_enabled);off("imgcache",img_cache_enabled);off("descmemo",desc_memo_enabled);off("dynpartial",dyn_partial_enabled);
-       off("xmemo",xmemo_enabled);off("texelmemo",texel_memo_enabled);off("texelcopy",texel_copy_enabled);off("wtrack",wtrack::enabled);off("depthaspect",depth_aspect_enabled);
+       off("xmemo",xmemo_enabled);off("texelmemo",texel_memo_enabled);off("texelcopy",texel_copy_enabled);off("wtrack",wtrack::enabled);off("depthaspect",depth_aspect_enabled);off("tmplfresh",tmpl_freshness_enabled);
        // The GPU-resident indexed draw and the GPU-resident indirect template, switched live the same way the
        // gfx-indexed-resident=0 marker switches them at start-up: both go off together, so the guest-memory
        // source of the draw arguments can be compared with the resident source in one session.
@@ -12874,7 +13059,7 @@ static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::r
           {"texdirty",&tex_dirty},{"texmemo",&texel_memo_enabled},{"imgcache",&img_cache_enabled},{"texviewcache",&texel_view_cache_enabled},
           {"descmemo",&desc_memo_enabled},{"desccompute",&desc_memo_compute_enabled},{"dynpartial",&dyn_partial_enabled},{"xmemo",&xmemo_enabled},
           {"bindcache",&bind_cache_enabled},{"ownedinput",&owned_input_copy_enabled},{"rbfullcopy",&readback_fullcopy_enabled},{"bboxready",&indexed_bbox_ready_enabled},{"bboxprobe",&indexed_bbox_probe_enabled},{"wbfilter",&wb_interval_filter_enabled},{"wbfverify",&wb_interval_verify_enabled},
-          {"gpuindexed",&gpu_indexed_enabled},{"uppro",&upload_prologue},{"depthaspect",&depth_aspect_enabled},
+          {"gpuindexed",&gpu_indexed_enabled},{"uppro",&upload_prologue},{"depthaspect",&depth_aspect_enabled},{"tmplfresh",&tmpl_freshness_enabled},
           {"pipefast",&pipeline_fast_enabled},{"pipememo",&pipe_memo},{"occlusion",&occlusion_batch_enabled},
           {"vcache",&vcache::enabled},{"texrecord",&texture_record_cache_enabled},{"adpf",&performance_hint::enabled},{"timeline",&timeline_enabled},
           {"pushdesc",&push_descriptor_enabled},{"recimgfast",&rec_img_fast_enabled},{"flushcoalesce",&flush_coalesce_enabled},{"vcachetexel",&vcache_texel_enabled},{"pushmemo",&push_memo_enabled},{"computepushmemo",&compute_push_memo_enabled},{"pushmemovolatile",&push_memo_volatile_enabled},{"tpltexres",&tpl_texel_resident_enabled},{"btimgsub",&bt_img_sub_cache},{"nodupflat",&snap_nodup_flat},
@@ -12888,6 +13073,18 @@ static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::r
           if(!strcmp(tok,"mipmaxlod0")){mipmaxlod0_want=v;continue;}
           // fencespin is the hybrid-wait spin window in microseconds (0 = pure blocking wait).
           if(!strcmp(tok,"fencespin")){int us=atoi(eq+1);if(us<0)us=0;if(us>5000)us=5000;if(us!=int(fence_spin_us)){fence_spin_us=unsigned(us);xbg_logf("LIVE-SET fencespin=%u at present %llu",fence_spin_us,(unsigned long long)pr);}continue;}
+          // occvisible: treat a samples-passed report of 0 as "visible" for the rest of this session.
+          // The startup marker gfx-occlusion-visible needs a restart, which is exactly what a
+          // same-session A/B cannot afford when the flicker is intermittent; this flips it live so
+          // the two answers can be compared inside one run. Devices default it off unless Mali.
+          if(!strcmp(tok,"occvisible")){if(bool(v)!=occlusion_force_visible){occlusion_force_visible=v;xbg_logf("LIVE-SET occvisible=%d at present %llu",v,(unsigned long long)pr);}continue;}
+          // eqalways: diagnostic only -- see the note at the pipeline build site. Turning it on
+          // rewrites every no-write EQUAL comparison to ALWAYS and reports how many pipelines it
+          // touched, so a flicker that disappears tells you depth equality was the cause.
+          if(!strcmp(tok,"eqalways")){if(bool(v)!=eq_always_diagnostic){eq_always_diagnostic=v;eq_always_hits=0;xbg_logf("LIVE-SET eqalways=%d at present %llu",v,(unsigned long long)pr);}continue;}
+          // supportprobe: log the shared support block's projection scalars whenever the viewport
+          // changes. See the note at support_block().
+          if(!strcmp(tok,"supportprobe")){if(bool(v)!=support_probe_enabled){support_probe_enabled=v;xbg_logf("LIVE-SET supportprobe=%d at present %llu",v,(unsigned long long)pr);}continue;}
           // rendermin is an integer knob, not a bool: the dynamic-resolution floor in percent (30..80).
           if(!strcmp(tok,"rendermin")){int pct=atoi(eq+1);if(pct<30)pct=30;if(pct>80)pct=80;if(pct!=xbg_render_min_pct_live){xbg_render_min_pct_live=pct;guest_process_set_render_min_pct(pct);xbg_logf("LIVE-SET rendermin=%d at present %llu",pct,(unsigned long long)pr);}continue;}
           // splitturns / splitms: how many intra-submission handoffs a frame may make (0 cuts nothing) and how much
