@@ -482,7 +482,7 @@ void probe_buffer(const std::string &shader,unsigned stage,unsigned binding,unsi
     capture.active=true;capture_data(label,data,bytes);capture.active=false;
 }
 void probe_dispatch_begin(){
-    if(probe_full()){full_capture.target=false;return;}
+    if(probe_full()){full_dispatch_begin();return;}
     if(!probe_is_active())return;probe_flush();probe.group="dispatch";++probe.groups;capture.events=probe.groups;
     capture_log("PROBE_GROUP group=%u kind=dispatch cs=%s",probe.groups,state.shader[5]?state.shader[5]->key.c_str():"none");
 }
@@ -549,7 +549,20 @@ void probe_start(uint64_t frame,bool lut){
     FILE *trace=fopen((directory+"/capture.txt").c_str(),"wb");if(!trace){probe.waiting=false;return;}
     probe.waiting=false;probe.lut=lut;probe.group.clear();probe.groups=probe.draws=probe.snapshots=0;probe.extra_buffer_bytes=0;probe.outputs.clear();probe.inputs.clear();probe.saved.clear();
     capture.directory=directory;capture.trace=trace;capture.frame=frame;capture.bytes=0;capture.events=0;capture.errors=0;capture.active=false;capture.probe=true;capture.full=full_capture.family!=0;
-    if(capture.full){unsigned family=full_capture.family;full_capture=FullCapture{};full_capture.family=family;capture_log("FULL_BEGIN version=1 family=%u frame=%llu maxBytes=268435456 maxTargetDraws=2 allDiagnosticOverrides=0 fenceAtPresentOnly=1",family,(unsigned long long)frame);}
+    if(capture.full){
+        const unsigned family=full_capture.family;
+        const unsigned attachment_pass=full_capture.attachment_pass;
+        full_capture=FullCapture{};full_capture.family=family;
+        airship_pass_capture=family==airship_attachment_capture;airship_pass_terrain=0;
+        if(airship_pass_capture){
+            full_capture.attachment_pass=attachment_pass;
+            // Keep ordinary draw and descriptor reuse while the pass observer is armed.
+            capture.probe=false;
+            capture.observer_trace=capture.trace;
+            capture.trace=nullptr;
+        }
+        capture_log("FULL_BEGIN version=1 family=%u frame=%llu maxBytes=268435456 fenceAtPresentOnly=1",family,(unsigned long long)frame);
+    }
     if(!capture.full)capture_log("PROBE version=3 frame=%llu lutProducer=%u rawReadback=full sampleGridMax=128x72x32 maxSnapshots=1024 maxFileBytes=%llu",(unsigned long long)capture.frame,unsigned(lut),(unsigned long long)capture_limit);
     xbg_logf("CODEX_PROBE armed frame=%llu directory=%s lutProducer=%u",(unsigned long long)capture.frame,directory.c_str(),unsigned(lut));
 }
@@ -594,6 +607,7 @@ void probe_frame_dump(Image &present){
 void probe_present(Image &present){
     if(probe.frame_dump_remaining)probe_frame_dump(present);
     if(probe_full()){full_present(present);return;}
+    if(capture.observer_trace)return;
     if(probe_is_active()){
         probe_flush();ProbeSurface final{probe_keep(present),{},false,"present"};if(final.image)probe_snapshot(final);
         // A window capture continues with the very next frame, so a flicker window can be compared frame
@@ -613,10 +627,16 @@ void probe_present(Image &present){
     // Honor-only manual paired-frame diagnosis. Consume each request so a
     // stale marker cannot continuously stall gameplay or overwrite evidence.
     const char *tablet=getenv("FFRS_PROFILE_TABLET");
-    if((value=='D' || value=='E') && tablet && tablet[0]=='1' && probe.repeat_captures<16){
+    if((value=='D' || value=='E' || value=='F' || value=='G') && tablet && tablet[0]=='1' && probe.repeat_captures<16){
         probe.repeat_mode=true;probe.compact=false;
         probe.spell_depth_test=probe.spell_cull_test=probe.spell_no_tests=probe.spell_empty_fragment=probe.spell_prepass_no_depth_write=false;
-        full_capture.family=value=='D'?1:2;++probe.repeat_captures;
+        full_capture.family=value=='G'?airship_attachment_capture:value=='F'?airship_buffer_capture:(value=='D'?1:2);++probe.repeat_captures;
+        if(value=='G'){
+            unsigned ordinal=0;
+            FILE *request=fopen((probe.base+"/gfx-codex-probe").c_str(),"rb");
+            if(request){if(fscanf(request,"G%u",&ordinal)!=1)ordinal=0;fclose(request);}
+            full_capture.attachment_pass=(ordinal<=83 || (ordinal>=100 && ordinal<=168))?ordinal:0;
+        }
         FILE *reset=fopen((probe.base+"/gfx-codex-probe").c_str(),"wb");if(!reset){probe.waiting=false;return;}fputc('0',reset);fclose(reset);
         probe_start(stats.presents.load()+2,false);return;
     }

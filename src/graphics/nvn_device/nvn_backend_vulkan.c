@@ -1203,6 +1203,32 @@ static void nvn_vulkan_fit_preserve_aspect(double source_w, double source_h,
  * the shape it has, so that nothing of the game's picture is cut away. The
  * bars that are left over are cleared, so that they do not show the picture
  * of an earlier frame. */
+/* Whether the present blit states its dependency on the image the engine just wrote.
+ * Off: the blit reads that image with no memory dependency across the two submissions, which
+ * Adreno 735 answers with stale pixels in whole regions (geometry toggling between frames).
+ * Marker gfx-src-barrier holding '0' turns it off for an A/B; it is re-read every few presents so
+ * the two answers can be compared inside one run. */
+static bool present_src_barrier_enabled = true;
+static uint32_t present_src_barrier_poll = 0;
+static void poll_present_src_barrier(void) {
+    if (present_src_barrier_poll++ % 30u) return;
+    static const char *paths[] = {
+        "/storage/emulated/0/Android/data/org.ffrs.gamewindow/files/gfx-src-barrier",
+        "/sdcard/Android/data/org.ffrs.gamewindow/files/gfx-src-barrier",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        FILE *f = fopen(paths[i], "rb");
+        if (!f) continue;
+        int c = fgetc(f);
+        fclose(f);
+        bool on = c != '0';
+        if (on != present_src_barrier_enabled) {
+            present_src_barrier_enabled = on;
+            fprintf(stderr, "[nvn] vulkan: present source barrier %s\n", on ? "on" : "off");
+        }
+        return;
+    }
+}
 static int nvn_vulkan_present_image(nvn_device_state *device, void *image, uint32_t format,
                                     uint32_t width, uint32_t height, const int32_t crop[4],
                                     int32_t interval, char *reason, size_t reason_size) {
@@ -1357,6 +1383,34 @@ static int nvn_vulkan_present_image(nvn_device_state *device, void *image, uint3
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
                          0, NULL, 1, &barrier);
+
+    /* The blit below reads the game's presented image. That image was written by an earlier
+     * submission on this same queue, and a queue only orders execution, not memory visibility:
+     * without a dependency here the blit may read stale or half-written pixels, which shows up as
+     * whole pieces of geometry toggling between frames. The image is already in TRANSFER_SRC_OPTIMAL
+     * (the engine leaves it there), so only the access masks need stating.
+     * Adreno 735 exposes this; a driver with a more forgiving cache hides it.
+     * Marker gfx-src-barrier holding '0' turns it off for an A/B. */
+    poll_present_src_barrier();
+    if (present_src_barrier_enabled && image) {
+        VkImageMemoryBarrier src_barrier;
+        memset(&src_barrier, 0, sizeof(src_barrier));
+        src_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        src_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        src_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        src_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        src_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        src_barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        src_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        src_barrier.image = (VkImage)(uintptr_t)image;
+        src_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        src_barrier.subresourceRange.levelCount = 1;
+        src_barrier.subresourceRange.layerCount = 1;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
+                             0, NULL, 1, &src_barrier);
+    }
 
     /* The letterbox bars around the picture only need to be cleared once per
      * swapchain image. Because the blit overwrites the destination rectangle on

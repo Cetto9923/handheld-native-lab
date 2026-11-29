@@ -1056,6 +1056,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         GameWindowNative.setFocusState(hasWindowFocus() ? 1 : 2);
     }
 
+    // ---- Thermal frame rate fallback: removed 2026-11-28 ------------------------------
+    // Dropping the target to 40 fps on a 60 Hz panel produces 3:2 pulldown judder, which reads
+    // as stutter/flicker on screen even though the engine renders identical frames (verified:
+    // 9 consecutive captures, screen-brightness range 0.23, zero drops). A lower target is not
+    // smoother here, it is uneven. The frame target stays whatever the user picked.
+
     @Override protected void onPause() {
         Log.i(TAG, "lifecycle onPause");
         resumed = false;

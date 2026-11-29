@@ -34,8 +34,11 @@ extern int ffrs_multiwait_event_waiting(void *) __attribute__((weak));
 #include <errno.h>
 #include <stdarg.h>
 #include <dlfcn.h>
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__)
 #include <sys/syscall.h>
+#endif
+#if defined(__ANDROID__)
+#include <asm/unistd.h>   /* __NR_sched_setaffinity for the guest-thread prime-core guard */
 #endif
 #if defined(__ANDROID__) || (defined(NSO_WITH_CXX_GUARDS) && NSO_WITH_CXX_GUARDS)
 /* Official NDK cxxabi.h: AArch64 uses the uint64_t guard ABI. Main's observed
@@ -249,9 +252,74 @@ static nso_host_thread *find_thread_locked(const void *thread) {
     return NULL;
 }
 
+/* Keep guest threads off the prime core so the engine's graphics translator (dm-gfx) owns it.
+ *
+ * Measured on Honor ROD2-W69 (SM8635): dm-gfx is pinned to cpu7 (the Cortex-X4) and saturates it
+ * (94.8% busy), while the UE threads it feeds are allowed on all eight cores and migrate across
+ * cpu3..cpu6. Whenever one of them lands on cpu7 it displaces dm-gfx for that slice, which is what
+ * the engine's own "AFFINITY reassert was=0x7f" line reports. The prime core is the only place the
+ * per-frame translation cost is low, so the guest threads are excluded from it instead.
+ *
+ * This changes placement only: no render path, fence, timing or game state is touched, and it is a
+ * no-op on a device whose cores share one frequency tier. files/gfx-no-thread-prime-guard turns it
+ * off for an A/B. */
+static void thread_avoid_prime_core(void) {
+#if defined(__ANDROID__)
+    /* Raw syscall with a bitmask: no _GNU_SOURCE and no CPU_* macro is needed for it, and the
+     * kernel takes cpumask_size() bytes (1024 covers every NR_CPUS in use). */
+    static int enabled = -1;
+    static unsigned long keep_mask = 0;
+    if (enabled < 0) {
+        /* Same resolution the engine's other host-side markers use (see the oe-operation-mode read). */
+        static const char *dirs[] = {
+            "/storage/emulated/0/Android/data/org.ffrs.gamewindow/files",
+            "/sdcard/Android/data/org.ffrs.gamewindow/files",
+        };
+        int c = -1;
+        for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/gfx-no-thread-prime-guard", dirs[i]);
+            FILE *m = fopen(path, "rb");
+            if (m) { c = fgetc(m); fclose(m); break; }
+        }
+        enabled = (c == '0' || c == '1') ? 0 : 1;   /* present = off, absent = on */
+        const long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+        long prime = 0, second = 0;
+        int prime_cpu = -1;
+        for (long cpu = 0; cpu < ncpu && cpu < 64; ++cpu) {
+            char fpath[96];
+            snprintf(fpath, sizeof(fpath), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", cpu);
+            FILE *f = fopen(fpath, "rb");
+            if (!f) continue;
+            long v = 0;
+            if (fscanf(f, "%ld", &v) != 1) v = 0;
+            fclose(f);
+            if (v <= 0) continue;
+            if (v > prime) { second = prime; prime = v; prime_cpu = (int)cpu; }
+            else if (v < prime && v > second) second = v;
+        }
+        /* Only narrow the mask on a device that actually has a faster core to protect. */
+        if (prime_cpu >= 0 && second > 0 && prime > second) {
+            for (long cpu = 0; cpu < ncpu && cpu < 64; ++cpu) if (cpu != prime_cpu) keep_mask |= 1ul << cpu;
+            fprintf(stderr, "[hle] thread prime-core guard on: prime_cpu=%d mask=0x%lx\n",
+                    prime_cpu, keep_mask);
+        } else {
+            keep_mask = 0;
+        }
+    }
+    if (!enabled || !keep_mask) return;
+    unsigned long mask[16];
+    memset(mask, 0, sizeof(mask));
+    mask[0] = keep_mask;
+    /* Best effort: a refusal only restores the system placement. */
+    syscall(__NR_sched_setaffinity, 0, sizeof(mask), mask);
+#endif
+}
+
 static void *thread_worker(void *arg) {
     nso_host_thread *th = (nso_host_thread *)arg;
     s_current_host_thread=th;
+    thread_avoid_prime_core();
     uint64_t tid = current_native_tid();
 
     pthread_mutex_lock(&th->mutex);

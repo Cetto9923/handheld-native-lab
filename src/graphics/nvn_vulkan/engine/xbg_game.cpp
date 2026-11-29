@@ -371,13 +371,20 @@ bool storage_without_format_listed(VkFormat f){
 }
 uint64_t last_attachment_trace=UINT64_MAX;
 struct Capture {
-    std::string directory;FILE *trace=nullptr;uint64_t frame=0,bytes=0;
+    std::string directory;FILE *trace=nullptr,*observer_trace=nullptr;uint64_t frame=0,bytes=0;
     unsigned events=0,errors=0;bool active=false,probe=false,full=false;
-    ~Capture(){if(trace)fclose(trace);}
+    FILE *output() const{return observer_trace?observer_trace:trace;}
+    void close(){
+        if(trace)fclose(trace);
+        if(observer_trace)fclose(observer_trace);
+        trace=observer_trace=nullptr;
+    }
+    ~Capture(){close();}
 } capture;
 constexpr uint64_t capture_limit=64ull*1024*1024;
 void capture_log(const char *format,...){
-    if(!capture.trace)return;va_list args;va_start(args,format);vfprintf(capture.trace,format,args);va_end(args);fputc('\n',capture.trace);fflush(capture.trace);
+    FILE *file=capture.output();
+    if(!file)return;va_list args;va_start(args,format);vfprintf(file,format,args);va_end(args);fputc('\n',file);fflush(file);
 }
 bool capture_begin(const char *kind,uint64_t present){
     if(capture.probe){capture.active=false;return false;}
@@ -1355,6 +1362,10 @@ bool find_indirect_template(uint64_t address,XbgIndirectTemplateRow &row,std::sh
 // gfx-wb-skip = 1 / 0; A/B target wbskip.
 bool wb_skip=false;uint64_t wb_skipped=0,wb_skipped_bytes=0;
 void cpu_access(uint64_t address,uint64_t bytes,unsigned why=0);   // resolve pending GPU results overlapping a CPU access
+// Occlusion-report diagnostic (marker gfx-live-set "occreport=1"): declared here because
+// retire_slot() reads the query results back long before write_report() defines the switch.
+static int occreport_diag=0;
+static uint64_t occreport_logged=0;
 void resolve_pending();
 void resolve_slot_writebacks(const void *slot);
 void resolve_known_reports();
@@ -1708,6 +1719,9 @@ extern "C" void guest_process_set_render_min_pct(int pct);
 static uint64_t timeline_now(){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 static uint64_t tl_pass_begin_ns=0;
 struct OpenPass {VkRenderPass pass{};VkFramebuffer framebuffer{};VkCommandBuffer cmd{};ImageList images;uint64_t gen=0;p_set_rt rt{};uint32_t draws=0;bool depth_attached=false,depth_used=false,attachment_only=true,depth_may_write=false,depth_writes=false,stencil_writes=false,depth_sample_visible=false;} open_pass;
+bool airship_pass_capture=false;
+unsigned airship_pass_terrain=0;
+void full_airship_pass_end(const OpenPass &pass,unsigned terrain);
 uint64_t open_pass_gen_seq=1;
 bool attachment_barrier_enabled=false;uint64_t attachment_barriers_deferred=0;
 bool depth_aspect_enabled=false,preparing_draw_descriptors=false;uint64_t depth_aspect_kept=0;
@@ -1730,7 +1744,7 @@ size_t readback_keep_standard=1;
 // samples_report_seen: the game has recorded a samples-passed report (D2R never does: its ~8 pending reports a frame are
 // all timestamps).
 bool heavy_timestamps=false;extern uint64_t pass_fast_hits;   // gfx-heavy-timestamps = '1': timestamp reports end the pass with full barriers, as before
-bool no_occlusion_queries=false,occlusion_force_visible=false,samples_report_seen=false;uint64_t samples_reports=0,samples_reported=0,counter_ops[3]={};extern uint64_t pipeline_fast_hits;extern bool pipe_memo;extern uint64_t pipe_memo_hits,pipe_memo_misses;extern uint64_t snap_front_hits,snap_map_hits,snap_invalidations,snap_invalidated;extern std::atomic<uint64_t> quad_rewrites,warp_rewrites,ldc_folds,temps_forwarded,nan_minmax_swaps;namespace vcache{extern bool enabled;extern uint64_t hits,hit_bytes,fills,fill_bytes,refills,volatiles,untracked,flushes;size_t live();VkDeviceSize arena_bytes();}   // counter_ops: resets, timestamp reports, samples reports recorded
+bool no_occlusion_queries=false,occlusion_force_visible=false,samples_report_seen=false;uint64_t samples_reports=0,samples_reported=0,counter_ops[3]={};extern uint64_t pipeline_fast_hits;extern bool pipe_memo;extern uint64_t pipe_memo_hits,pipe_memo_misses;extern uint64_t snap_front_hits,snap_map_hits,snap_invalidations,snap_invalidated;extern std::atomic<uint64_t> quad_rewrites,warp_rewrites,ldc_folds,temps_forwarded,nan_minmax_swaps;namespace vcache{extern bool enabled;extern uint64_t hits,hit_bytes,fills,fill_bytes,refills,volatiles,untracked,flushes;size_t live();VkDeviceSize arena_bytes();void report_pool_drops(double frames);}   // counter_ops: resets, timestamp reports, samples reports recorded
 // Resident uniform texel copies (texel_acquire, before descriptors()).
 struct TexelKey{uint64_t base,bytes;uint32_t format;bool operator==(const TexelKey &o)const{return base==o.base&&bytes==o.bytes&&format==o.format;}};
 struct TexelKeyHash{size_t operator()(const TexelKey &k)const{uint64_t x=k.base*0x9E3779B97F4A7C15ull^k.bytes*0xC2B2AE3D27D4EB4Full^k.format;x^=x>>29;return size_t(x*0xBF58476D1CE4E5B9ull);}};
@@ -1831,7 +1845,13 @@ void begin_occlusion_query(VkCommandBuffer cmd,VkQueryPool pool,uint32_t index){
     need(!open_occlusion.cmd,"Nested occlusion query");
     vkCmdBeginQuery(cmd,pool,index,VK_QUERY_CONTROL_PRECISE_BIT);open_occlusion={cmd,pool,index};++occlusion_queries_started;
 }
-bool end_open_pass(){if(open_pass.cmd){if(__builtin_expect(timeline_enabled,0) && tl_pass_begin_ns){uint64_t d=timeline_now()-tl_pass_begin_ns;if(d>=300000)xbg_logf("NVN TL pass t=%llu ms=%.2f images=%zu depth=%d tid=%d",(unsigned long long)timeline_now(),double(d)/1e6,open_pass.images.size(),int(open_pass.depth_attached),int(gettid()));}end_occlusion_query();vkCmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd);++open_pass_gen_seq;open_pass=OpenPass{};tl_pass_begin_ns=0;++pass_end_by[cur_op<64?cur_op:63];return true;}return false;}
+bool end_open_pass(){if(open_pass.cmd){if(__builtin_expect(timeline_enabled,0) && tl_pass_begin_ns){uint64_t d=timeline_now()-tl_pass_begin_ns;if(d>=300000)xbg_logf("NVN TL pass t=%llu ms=%.2f images=%zu depth=%d tid=%d",(unsigned long long)timeline_now(),double(d)/1e6,open_pass.images.size(),int(open_pass.depth_attached),int(gettid()));}end_occlusion_query();vkCmdEndRenderPass(open_pass.cmd);if(open_pass.depth_attached && !open_pass.depth_used){++depth_idle_passes;pass_prof_depth_idle(open_pass.cmd);}pass_prof_end(open_pass.cmd);++open_pass_gen_seq;
+    if(__builtin_expect(airship_pass_capture,0)){
+        full_airship_pass_end(open_pass,airship_pass_terrain);
+        airship_pass_terrain=0;
+    }
+    open_pass=OpenPass{};
+    tl_pass_begin_ns=0;++pass_end_by[cur_op<64?cur_op:63];return true;}return false;}
 struct PerfCounts{size_t pipelines,layouts,samplers,passes,images,host_segments,host_bytes;};
 PerfCounts perf_counts();
 // Opt-in counts only: resource counts do not attribute driver or guest memory.
@@ -2179,9 +2199,20 @@ void retire_slot(Slot &s){
     CPU_SCOPE(Cleanup);gfx_probe_seg_tick(GFX_SEG_CLEANUP);uint64_t c0=timing_clock();
     // One readback per occlusion pool (the fence has signalled, so every used query is available).
     {static std::vector<uint64_t> results;size_t used=s.occlusion_used;results.assign(used,0);
-     if(s.query_copied==used && used){s.query_results.invalidate();memcpy(results.data(),s.query_results.mapped,used*8);}
+     const bool copied_path=(s.query_copied==used && used);
+     if(copied_path){s.query_results.invalidate();memcpy(results.data(),s.query_results.mapped,used*8);}
      else for(size_t i=0;i*256<used;i++){uint32_t n=uint32_t(std::min<size_t>(256,used-i*256));VK(vkGetQueryPoolResults(cfg.device,s.occlusion_pools[i],0,n,n*sizeof(uint64_t),results.data()+i*256,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));}
      s.query_copied=0;
+     // Diagnostic (gfx-live-set "occreport=1"): the readback itself. copied_path=1 means the values came from the
+     // GPU copy made at submit; 0 means they were fetched here. A whole pool reading 0 while copied_path=1 is the
+     // "copy never landed / landed on reused arena memory" case; nonzero zeros with copied_path=0 are real counts.
+     if(occreport_diag && occreport_logged<240 && used){
+         size_t nz=0;for(size_t i=0;i<used;i++)if(results[i])++nz;
+         xbg_logf("NVN OCCREAD present=%llu used=%zu copied_path=%d nonzero=%zu first=%llu/%llu/%llu/%llu",
+             (unsigned long long)stats.presents.load(),used,int(copied_path),nz,
+             (unsigned long long)(used>0?results[0]:0),(unsigned long long)(used>1?results[1]:0),
+             (unsigned long long)(used>2?results[2]:0),(unsigned long long)(used>3?results[3]:0));
+     }
      for(size_t i=0;i<s.query_refs.size();i++){auto e=epochs.find(s.query_refs[i].first);if(e==epochs.end())continue;uint64_t a=s.query_refs[i].second;
          if(a>=e->second.base && a<e->second.size()){auto &q=e->second.q[a-e->second.base];q.value=i<used?results[i]:0;q.known=true;}}
      s.query_refs.clear();for(auto &e:epochs)e.second.advance_known();}
@@ -2524,7 +2555,7 @@ void perf_frame(){
                  perf.bc_upload_decoded_bytes/1048576.0,perf.bc_upload_decode_ns/1e6);
     if(bright::enabled){xbg_logf("NVN PERF bright applied=%.2f k=%.2f",bright::applied/f,bright::last_k);bright::applied=0;}
     if(tex_dirty){xbg_logf("NVN PERF texdirty tracked=%.1f checks=%.1f changed=%.1f",tex_dirty_tracked/f,tex_dirty_checks/f,tex_dirty_changed/f);tex_dirty_tracked=tex_dirty_checks=tex_dirty_changed=0;}
-    if(vcache::enabled){xbg_logf("NVN PERF vcache hits=%.1f (%.2fMB) fills=%.1f (%.2fMB) refills=%.2f volatile=%llu untracked=%llu flushes=%llu entries=%zu arena=%.1fMB pools=%d",vcache::hits/f,vcache::hit_bytes/1048576.0/f,vcache::fills/f,vcache::fill_bytes/1048576.0/f,vcache::refills/f,(unsigned long long)vcache::volatiles,(unsigned long long)vcache::untracked,(unsigned long long)vcache::flushes,vcache::live(),vcache::arena_bytes()/1048576.0,[]{int live=0,used=0;uint64_t adds=0;if(nvn_dirty_slot_stats)nvn_dirty_slot_stats(&live,&used,&adds);return used;}());vcache::hits=vcache::hit_bytes=vcache::fills=vcache::fill_bytes=vcache::refills=0;}
+    if(vcache::enabled){xbg_logf("NVN PERF vcache hits=%.1f (%.2fMB) fills=%.1f (%.2fMB) refills=%.2f volatile=%llu untracked=%llu flushes=%llu entries=%zu arena=%.1fMB pools=%d",vcache::hits/f,vcache::hit_bytes/1048576.0/f,vcache::fills/f,vcache::fill_bytes/1048576.0/f,vcache::refills/f,(unsigned long long)vcache::volatiles,(unsigned long long)vcache::untracked,(unsigned long long)vcache::flushes,vcache::live(),vcache::arena_bytes()/1048576.0,[]{int live=0,used=0;uint64_t adds=0;if(nvn_dirty_slot_stats)nvn_dirty_slot_stats(&live,&used,&adds);return used;}());vcache::hits=vcache::hit_bytes=vcache::fills=vcache::fill_bytes=vcache::refills=0;vcache::report_pool_drops(f);}
     {static uint64_t pm=0,pe=0;xbg_logf("NVN PERF pipelines_new=%llu evicted=%llu warm_hits=%llu created=%llu create_ms=%.1f create_max_ms=%.1f warm_built=%llu warm_failed=%llu warm_ms=%.0f async_skips=%llu async_built=%llu",(unsigned long long)(pipeline_counts.misses-pm),(unsigned long long)(pipeline_counts.evictions-pe),(unsigned long long)warm::hits,(unsigned long long)warm::creates,warm::create_ns/1e6,warm::create_max_ns/1e6,(unsigned long long)warm::built.load(),(unsigned long long)warm::failed.load(),warm::build_ns.load()/1e6,(unsigned long long)warm::async_skips.exchange(0),(unsigned long long)warm::async_built.load());warm::hits=warm::creates=warm::create_ns=warm::create_max_ns=0;pm=pipeline_counts.misses;pe=pipeline_counts.evictions;}
     xbg_logf("NVN PERF compute_pipelines warm_hits=%llu created=%llu create_ms=%.2f create_max_ms=%.2f",(unsigned long long)warm::compute_hits,(unsigned long long)warm::compute_creates,warm::compute_create_ns/1e6,warm::compute_create_max_ns/1e6);
     warm::compute_hits=warm::compute_creates=warm::compute_create_ns=warm::compute_create_max_ns=0;
@@ -3239,7 +3270,38 @@ constexpr size_t min_bytes=256;constexpr VkDeviceSize budget=256ull<<20;constexp
 enum State:uint8_t{EMPTY,CACHED,VOLATILE,UNTRACKED};
 struct Entry{Buffer buffer;uint64_t hash=0;uint64_t stamp=0,filled_pres=0,retry_pres=0;uint32_t uses_since_fill=0;State state=EMPTY;};
 struct KeyHash{size_t operator()(const std::pair<uint64_t,uint64_t> &k)const{uint64_t x=k.first*0x9E3779B97F4A7C15ull^k.second*0xC2B2AE3D27D4EB4Full;return size_t(x^(x>>29));}};
-std::unordered_map<std::pair<uint64_t,uint64_t>,Entry,KeyHash> map;Arena arena;std::vector<ArenaChunk> spare;
+using PoolRangeKey = std::pair<uint64_t, uint64_t>;
+std::unordered_map<PoolRangeKey,Entry,KeyHash> map;
+Arena arena;std::vector<ArenaChunk> spare;
+std::set<PoolRangeKey> pool_ranges;
+uint64_t max_pool_range_bytes=0;
+bool pool_ranges_complete=true;
+uint64_t pool_drop_calls=0, pool_drop_examined=0, pool_drop_removed=0, pool_drop_ns=0;
+
+bool track_pool_ranges(){
+    return properties.vendorID==0x5143 && properties.deviceID==0x43030b00 &&
+        properties.driverVersion==0x802fa02e;
+}
+
+Entry &entry_for(uint64_t address, uint64_t bytes){
+    auto [it, inserted]=map.try_emplace({address,bytes});
+    if(inserted && track_pool_ranges() && pool_ranges_complete){
+        if(bytes && bytes<=UINT64_MAX-address){
+            pool_ranges.insert(it->first);
+            max_pool_range_bytes=std::max(max_pool_range_bytes,bytes);
+        }else{
+            pool_ranges_complete=false;
+        }
+    }
+    return it->second;
+}
+
+void clear_entries(){
+    map.clear();
+    pool_ranges.clear();
+    max_pool_range_bytes=0;
+    pool_ranges_complete=true;
+}
 struct VolFront{uint64_t addr=0,bytes=0,retry_pres=0,epoch=0;bool is_vol=false;};
 VolFront vol_front[512];uint64_t vol_epoch=1;
 struct HitFront{uint64_t addr=0,bytes=0,epoch=0;Entry *entry=nullptr;};
@@ -3264,11 +3326,54 @@ Buffer alloc_buf(size_t bytes){
     }
     return arena.alloc(bytes);
 }
-void flush(){if(arena.chunks.empty() && map.empty())return;std::vector<ArenaChunk> old;old.swap(arena.chunks);arena.current=0;arena.used_total=0;arena.peak=0;map.clear();++vol_epoch;++flushes;
+void flush(){if(arena.chunks.empty() && map.empty())return;std::vector<ArenaChunk> old;old.swap(arena.chunks);arena.current=0;arena.used_total=0;arena.peak=0;clear_entries();++vol_epoch;++flushes;
     retire_handle([old]()mutable{for(auto &c:old){if(c.buffer){memo_forget_buffer(c.buffer);texel_view_forget_buffer(c.buffer,"vcache::flush");}if(c.size==arena_chunk_bytes && spare.size()<24){c.used=0;spare.push_back(c);}else Arena::destroy(c);}});}   // after the recording slot retires, no submission reads them
 size_t release_spare(){size_t n=spare.size();for(auto &c:spare)Arena::destroy(c);spare.clear();if(n)xbg_logf("NVN vcache spare released chunks=%zu",n);return n;}
-void release(){arena.release();release_spare();map.clear();++vol_epoch;}
-void drop_pool(uint64_t base,uint64_t bytes){bool any=false;for(auto it=map.begin();it!=map.end();){if(it->first.first<base+bytes && it->first.first+it->first.second>base){it=map.erase(it);any=true;}else ++it;}if(any)++vol_epoch;}
+void release(){arena.release();release_spare();clear_entries();++vol_epoch;}
+void drop_pool(uint64_t base,uint64_t bytes){
+    const bool tracked=track_pool_ranges();
+    const uint64_t start=tracked?timing_clock():0;
+    const uint64_t pool_end=base+bytes;
+    uint64_t examined=0, removed=0;
+    if(tracked && pool_ranges_complete && max_pool_range_bytes &&
+       bytes<=UINT64_MAX-base && !ab_off("vpoolindex")){
+        // Every overlapping range starts below pool_end and less than its
+        // width before base. A stale maximum after deletion only widens this scan.
+        const uint64_t earliest=base>=max_pool_range_bytes?base-max_pool_range_bytes+1:0;
+        auto it=pool_ranges.lower_bound({earliest,0});
+        while(it!=pool_ranges.end() && it->first<pool_end){
+            ++examined;
+            if(it->first+it->second>base){
+                removed+=map.erase(*it);
+                it=pool_ranges.erase(it);
+            }else ++it;
+        }
+    }else{
+        for(auto it=map.begin();it!=map.end();){
+            ++examined;
+            if(it->first.first<pool_end && it->first.first+it->first.second>base){
+                if(tracked)pool_ranges.erase(it->first);
+                it=map.erase(it);
+                ++removed;
+            }else ++it;
+        }
+    }
+    if(removed)++vol_epoch;
+    if(tracked){
+        ++pool_drop_calls;
+        pool_drop_examined+=examined;
+        pool_drop_removed+=removed;
+        pool_drop_ns+=timing_clock()-start;
+    }
+}
+
+void report_pool_drops(double frames){
+    if(!pool_drop_calls)return;
+    xbg_logf("NVN PERF vcache_pool drops=%.1f examined=%.1f removed=%.1f ms=%.3f",
+             pool_drop_calls/frames,pool_drop_examined/frames,pool_drop_removed/frames,
+             pool_drop_ns/1e6/frames);
+    pool_drop_calls=pool_drop_examined=pool_drop_removed=pool_drop_ns=0;
+}
 inline bool is_volatile(uint64_t address,size_t bytes){
     if(bytes<min_bytes)return false;
     const VolFront &vf=vol_front[vol_idx(address,bytes)];
@@ -3317,11 +3422,11 @@ bool lookup(uint64_t address,size_t bytes,Buffer &out){
     }
     const void *p=reinterpret_cast<const void*>(uintptr_t(address));
     if(overlaps_wtrack(address,bytes)){
-        Entry &e=map[{address,uint64_t(bytes)}];e.state=UNTRACKED;e.retry_pres=cur_pres+retry_after_presents;note_vol_front(address,bytes,true,e.retry_pres);hf={address,uint64_t(bytes),vol_epoch,&e};++untracked;return false;
+        Entry &e=entry_for(address,bytes);e.state=UNTRACKED;e.retry_pres=cur_pres+retry_after_presents;note_vol_front(address,bytes,true,e.retry_pres);hf={address,uint64_t(bytes),vol_epoch,&e};++untracked;return false;
     }
     uint64_t cur_hash=fast_buffer_hash(p,bytes);
     if(arena.used_total+bytes>budget)flush();
-    Entry &f=map[{address,uint64_t(bytes)}];
+    Entry &f=entry_for(address,bytes);
     Buffer b=alloc_buf(bytes);memcpy(b.mapped,p,bytes);b.flush();
     f.buffer=b;f.hash=cur_hash;f.filled_pres=cur_pres;f.uses_since_fill=0;f.state=CACHED;note_vol_front(address,bytes,false,0);hf={address,uint64_t(bytes),vol_epoch,&f};++fills;fill_bytes+=bytes;out=b;return true;
 }
@@ -3613,6 +3718,9 @@ void fire_trace_sort_uniform(const std::string &,unsigned,unsigned,unsigned,cons
 void probe_texel_buffer(const std::string &shader,unsigned stage,unsigned binding,unsigned element,const Buffer &source,VkFormat format,uint64_t guest,uint64_t full_bytes,bool resident);
 void probe_bind(Image &im,const view_t *view,bool storage,uint32_t stage,uint32_t binding,VkImageView image_view,const std::string &shader);
 void probe_full_buffer(const std::string &,unsigned,unsigned,unsigned,const Buffer &,uint64_t,uint64_t,VkFormat,bool);
+void full_airship_texel(const char *,unsigned,const Buffer &,uint64_t,uint64_t,uint64_t,VkFormat);
+void full_airship_height(Image &,const VkDescriptorImageInfo &);
+void full_airship_uniform(uint64_t,size_t,const Buffer &);
 void probe_full_image(Image &,VkImageView,unsigned,unsigned,unsigned,bool,const std::string &);
 bool probe_full_target();
 // Address-ordered index of image storage, rebuilt lazily when images change.
@@ -3865,11 +3973,31 @@ void resolve_slot_writebacks(const void *slot){
         writeback_bytes+=w.bytes;w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
     pending_writebacks.swap(keep);recompute_pending_wb_bounds();resolving_pending=false;
 }
+// Diagnostic (marker gfx-live-set "occreport=1", default off): log what is written into the guest's
+// NVNcounterData and whether the guest ever reads it back before the next report lands. The three
+// occlusion arms (no_occlusion=1 / occlusion_visible=0 / occlusion_visible=1) all still lose the same
+// terrain block, so what the guest is actually told — and whether it looks — is the one link in the
+// chain nothing has observed yet. Bounded: at most 24 reports per counter epoch and 240 in total.
+static uint64_t occreport_epoch_seen=0,occreport_epoch_count=0;
+// Which entry point wrote the report: 1 = resolve_known_reports (checks known_upto), 2 = resolve_pending
+// (writes every pending report unconditionally). A 2 with known_upto<count is a report that handed the
+// guest a partial sum.
+static int occreport_site=0;
 void write_report(const PendingReport &r){
-    uint64_t samples=0;auto e=epochs.find(r.epoch);if(e!=epochs.end()){e->second.advance_known();samples=e->second.prefix(r.count);}
+    uint64_t samples=0;uint64_t k_upto=0,k_size=0,k_count=r.count;bool have_epoch=false;
+    auto e=epochs.find(r.epoch);if(e!=epochs.end()){e->second.advance_known();samples=e->second.prefix(r.count);have_epoch=true;k_upto=e->second.known_upto;k_size=e->second.size();}
     uint64_t value=r.ts_value;if(timestamp_bits<64)value&=(uint64_t(1)<<timestamp_bits)-1;
     uint64_t reported_samples=samples;
     if(r.type==NVN_COUNTER_TYPE_SAMPLES_PASSED){
+        if(occreport_diag && occreport_logged<240){
+            if(r.epoch!=occreport_epoch_seen){occreport_epoch_seen=r.epoch;occreport_epoch_count=0;}
+            if(occreport_epoch_count<24){++occreport_epoch_count;++occreport_logged;
+                xbg_logf("NVN OCCREPORT present=%llu site=%d addr=%#llx epoch=%llu count=%llu known_upto=%llu size=%llu epoch_found=%d ts_known=%d raw_samples=%llu will_report=%llu force_visible=%d no_occlusion=%d",
+                    (unsigned long long)stats.presents.load(),occreport_site,(unsigned long long)r.addr,(unsigned long long)r.epoch,
+                    (unsigned long long)k_count,(unsigned long long)k_upto,(unsigned long long)k_size,int(have_epoch),int(r.ts_known),
+                    (unsigned long long)samples,(unsigned long long)(occlusion_force_visible&&samples==0?1000ull:(no_occlusion_queries?1000ull:samples)),
+                    int(occlusion_force_visible),int(no_occlusion_queries));}
+        }
         // Count what the guest is actually told. A zero handed to the guest without the
         // force-visible override makes the game cull that draw and keep the previous frame's
         // picture, which is indistinguishable from a flicker in the captured frames. Tracking
@@ -3892,6 +4020,7 @@ void write_report(const PendingReport &r){
 }
 // Reports whose timestamp and samples are all known are written in order.
 void resolve_known_reports(){
+    occreport_site=1;
     size_t done=0;
     for(;done<pending_reports.size();done++){const auto &r=pending_reports[done];if(!r.ts_known)break;auto e=epochs.find(r.epoch);bool known=true;if(e!=epochs.end()){e->second.advance_known();known=e->second.known_upto>=std::min<uint64_t>(r.count,e->second.size());}if(!known)break;write_report(r);}
     if(done){
@@ -3921,6 +4050,7 @@ void resolve_pending(){
     auto writebacks=std::move(pending_writebacks);pending_writebacks.clear();clear_pending_wb_bounds();nvn_wb_del+=writebacks.size();
     wb_interval_index.clear();   // V14: every pending writeback just left the list
     for(auto &w:writebacks){w.buffer.invalidate();invalidate_cpu_range(w.addr,w.bytes);memcpy(reinterpret_cast<void*>(w.addr),w.buffer.mapped,w.bytes);}
+    occreport_site=2;
     for(auto &r:pending_reports)write_report(r);
     pending_reports.clear();
     clear_pending_rep_bounds();
@@ -4648,11 +4778,15 @@ void quad_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,co
 // shaders' warp-aggregated appends otherwise lose lanes 32-63 and overwrite entries. Both module loaders apply it. Off unless
 // the host asks (DM_GFX_WARP32, which the Android app sets to 1; marker gfx-warp32 = 1 / 0), and only where subgroups are
 // wider than 32 lanes on Qualcomm Adreno.
-bool warp32=false;std::atomic<uint64_t> warp_rewrites{0};
+bool warp32=false,airship_warp32=true;std::atomic<uint64_t> warp_rewrites{0};
 void warp_rewrite(std::vector<uint32_t> &words,uint32_t stage,const char *key,const char *loader){
     const bool is_adreno = properties.vendorID == 0x5143 ||
                            strstr(properties.deviceName, "Adreno") != nullptr;
-    if(!warp32 || stage!=5 || subgroup.subgroupSize<=32 || !is_adreno)return;
+    // This terrain compaction shader is known to use a 32-lane ballot, shuffle
+    // and warp-aggregated atomic append. On a 64-lane Adreno it otherwise
+    // overwrites its own list even with correct GPU completion ordering.
+    const bool airship=airship_warp32 && subgroup.subgroupSize==64 && key && strcmp(key,"5e16585480bbc394")==0;
+    if((!warp32 && !airship) || stage!=5 || subgroup.subgroupSize<=32 || !is_adreno)return;
     std::vector<uint32_t> out;size_t k=xbg_spirv_warp32(words.data(),words.size(),subgroup.subgroupSize,out);
     if(k){
         // A vote-only module can acquire Ballot capability during rewriting; check the transformed requirements too.
@@ -6280,6 +6414,7 @@ struct BaseTplEntry{
     std::unique_ptr<PinnedSlotSets,PinnedSlotSetsDeleter> slot_sets;
 };
 struct BaseTplFront{uint64_t hash=0;const std::vector<uint64_t> *key=nullptr;BaseTplEntry *entry=nullptr;};
+using BaseTplMap = std::unordered_map<std::vector<uint64_t>, BaseTplEntry, SetKeyHash>;
 struct LayoutFastPlan{
     bool built=false,fast_eligible=false,has_uniform_texel=false;
     uint16_t elements=0,dyn_count=0;
@@ -6302,10 +6437,51 @@ struct ShaderDescPlan {
     uint64_t memo_epoch=0,images_epoch=0,base_hits=0,base_consec_misses=0,base_retry_frame=0,base_miss_frame=0,base_miss_frames=0;
     uint64_t last_img_slot=0,last_img_mep=0,last_img_iep=0,last_img_tpmem=0,last_img_tpoff=0,last_img_tpn=0,last_img_spmem=0,last_img_spoff=0;
     std::vector<LastImgSlot> last_imgs;
-    std::unordered_map<std::vector<uint64_t>,BaseTplEntry,SetKeyHash> tpl_map;
+    BaseTplMap tpl_map;
     std::array<std::array<BaseTplFront,2>,kBaseTplFrontSlots> front{};
     std::vector<uint64_t> last_miss_key;
 };
+
+// An image epoch change invalidates every lookup immediately. Destroying the
+// detached entries can be spread across presents: their descriptor pins still
+// use the normal slot fence and unpin generation.
+constexpr size_t kRetiredBaseTplLimit = 32768;
+constexpr size_t kBaseTplRetirePerPresent = 512;
+constexpr uint64_t kBaseTplRetireBudgetNs = 2000000;
+std::deque<BaseTplMap> retired_base_tpl_maps;
+size_t retired_base_tpl_entries = 0;
+
+void invalidate_base_templates(ShaderDescPlan &plan, bool image_only) {
+    plan.front = {};
+    const size_t count = plan.tpl_map.size();
+    const bool honor_driver = properties.vendorID == 0x5143 &&
+        properties.deviceID == 0x43030b00 && properties.driverVersion == 0x802fa02e;
+    if (image_only && count && honor_driver && !ab_off("tplretire") &&
+        count <= kRetiredBaseTplLimit - retired_base_tpl_entries) {
+        retired_base_tpl_maps.emplace_back();
+        retired_base_tpl_maps.back().swap(plan.tpl_map);
+        retired_base_tpl_entries += count;
+        return;
+    }
+    plan.tpl_map.clear();
+}
+
+void retire_base_templates_for_present() {
+    if (retired_base_tpl_maps.empty()) return;
+    const uint64_t start = timing_clock();
+    for (size_t i = 0; i < kBaseTplRetirePerPresent && !retired_base_tpl_maps.empty(); ++i) {
+        BaseTplMap &table = retired_base_tpl_maps.front();
+        table.erase(table.begin());
+        --retired_base_tpl_entries;
+        if (table.empty()) retired_base_tpl_maps.pop_front();
+        if ((i % 16) == 15 && timing_clock() - start >= kBaseTplRetireBudgetNs) break;
+    }
+}
+
+void clear_retired_base_templates() {
+    retired_base_tpl_maps.clear();
+    retired_base_tpl_entries = 0;
+}
 
 std::map<std::vector<uint32_t>,LayoutEntry> layout_cache;
 std::map<std::array<const void*,7>,LayoutEntry*> shader_layouts; // shader set -> layout (bindings are immutable per shader)
@@ -6550,7 +6726,9 @@ Buffer uniform_snapshot(uint64_t address,size_t copy){
     if(g_ui_moff!=0 && address==g_ui_moff_addr && copy>=64){   // 界面下移：投影矩阵另拷一份加纵向偏移，不进快照缓存 | UI shift: a separate copy of the projection matrix with a vertical offset, kept out of the snapshot caches
         Buffer src=uniform_snapshot_cached(address,copy);Buffer b=uniform_buffer(uniform_range(copy),src.mapped,copy);
         float m[16],o=float(g_ui_moff);memcpy(m,b.mapped,64);m[1]+=o*m[3];m[5]+=o*m[7];m[9]+=o*m[11];m[13]+=o*m[15];memcpy(b.mapped,m,64);b.flush();return b;}
-    return uniform_snapshot_cached(address,copy);
+    Buffer result=uniform_snapshot_cached(address,copy);
+    if(__builtin_expect(airship_pass_capture,0))full_airship_uniform(address,copy,result);
+    return result;
 }
 Buffer uniform_snapshot_cached(uint64_t address,size_t copy){CPU_SCOPE(Snapshot);
     const uint64_t l1h=address*0x9E3779B97F4A7C15ull^uint64_t(copy)*0xC2B2AE3D27D4EB4Full;
@@ -7591,6 +7769,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){
                                     TexelResident *res=(try_tpl_res && bytes<=65536)?DESC_CALL(TexelResidentAcquire, texel_acquire(base,bytes,VkFormat(tx.vk_fmt))):nullptr;
                                     if(res){
                                         out.keep(res->buffer);
+                                        if(__builtin_expect(airship_pass_capture,0))full_airship_texel(tx.shader_key,tx.binding,res->buffer,res->buffer.offset,base,bytes,VkFormat(tx.vk_fmt));
                                         if(pm_texel_res_n<16)pm_texel_res_bufs[pm_texel_res_n++]=res->buffer.buffer;
                                         if(__builtin_expect(perf_frame_timed,0))texel_frame_keys.insert((base<<12)^bytes);
                                         ++texel_binds;++texel_hits;
@@ -7599,6 +7778,7 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){
                                         any_snap_texel=true;
                                         snap_site=4;Buffer b=snapshot(base,bytes,texel_align,false);snap_site=0;
                                         out.keep(b);if(__builtin_expect(perf_frame_timed,0))texel_frame_keys.insert((base<<12)^bytes);++texel_binds;
+                                        if(__builtin_expect(airship_pass_capture,0))full_airship_texel(tx.shader_key,tx.binding,b,b.offset,base,bytes,VkFormat(tx.vk_fmt));
                                         VkBufferView bv=VK_NULL_HANDLE;
                                         if(__builtin_expect(tx.last_bv[0].view!=VK_NULL_HANDLE && tx.last_bv[0].tv_epoch==tv_ep_snap && tx.last_bv[0].vk_buf==b.buffer && tx.last_bv[0].offset==b.offset && tx.last_bv[0].bytes==bytes && tx.last_bv[0].fmt==tx.vk_fmt,1)){
                                             bv=tx.last_bv[0].view;
@@ -7622,10 +7802,22 @@ void descriptors(Descriptors &out,Commands &commands,bool compute){
                                         any_snap_texel=true;
                                         Buffer *tbuf=nullptr;VkDeviceSize toff=0;bool local_view=false;
                                         resolve_uniform_texel_buffer(out,base,bytes,pm.is_compute,tx.shader_key,tx.st,tx.binding,tbuf,toff,&local_view);
+                                        if(__builtin_expect(airship_pass_capture,0))full_airship_texel(tx.shader_key,tx.binding,*tbuf,toff,base,bytes,VkFormat(tx.vk_fmt));
                                         dst[tx.push_idx].view=resolve_texel_buffer_view(*tbuf,toff,bytes,VkFormat(tx.vk_fmt),local_view);
                                         any_slot_local_texel=any_slot_local_texel||local_view;
                                     }
                                 }
+                            }
+                        }
+                        if(__builtin_expect(airship_pass_capture,0) && !compute && pm.images.size()==1 &&
+                           state.shader[0] && !state.shader[4] && state.shader[0]->key=="5b9f1e0a7226d10b"){
+                            unsigned elem=0;
+                            for(const auto &binding:state.shader[0]->bindings){
+                                if(binding.binding==24 && elem<pm.entries.size()){
+                                    full_airship_height(*pm.images[0].im,dst[elem].image);
+                                    break;
+                                }
+                                elem+=binding.count;
                             }
                         }
                         if(pm.use_push){++push_memo_hits;if(pm_sh_state){pm_sh_state->consec_misses=0;pm_sh_state->miss_frames=0;pm_sh_state->backoff_shift=0;++pm_sh_state->hits;}return;}
@@ -8104,6 +8296,8 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
                     if(cand.im->slot_use!=slot_serial)cand.im->slot_use=slot_serial;
                     if(wi==1)std::swap(ls[0],ls[1]);
                     ++base_tpl_last_img_hits;
+                    if(__builtin_expect(airship_pass_capture,0) && ie.ns==nvn_stage[0] && ie.binding==24)
+                        full_airship_height(*ls[0].im,ls[0].info);
                     return ls[0].info;
                 }
             }
@@ -8120,6 +8314,8 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
                         auto *ls=&splan->last_imgs[elem_i*2];ls[1]=ls[0];ls[0]={handle,sh,gf.rec_rev,gf.rec,gf.im,gf.info,true};
                         if(gw==1)std::swap(gfb[0],gfb[1]);
                         ++base_tpl_last_img_hits;
+                        if(__builtin_expect(airship_pass_capture,0) && ie.ns==nvn_stage[0] && ie.binding==24)
+                            full_airship_height(*ls[0].im,ls[0].info);
                         return ls[0].info;
                     }
                 }
@@ -8207,6 +8403,8 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
                 record_ro_fast(&live);
             }
         }
+        if(__builtin_expect(airship_pass_capture,0) && ie.ns==nvn_stage[0] && ie.binding==24)
+            full_airship_height(*im,ii);
         return ii;
     };
     DescEntry stack_entries[64];
@@ -8250,7 +8448,7 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
         }
         key_buf[kn+ntex]=tp_mem;key_buf[kn+ntex+1]=tp_off;key_buf[kn+ntex+2]=sp_mem;key_buf[kn+ntex+3]=sp_off;
         if(splan->memo_epoch!=cur_mep || splan->images_epoch!=cur_iep){
-            splan->tpl_map.clear();splan->front={};
+            invalidate_base_templates(*splan, splan->memo_epoch == cur_mep);
             splan->memo_epoch=cur_mep;splan->images_epoch=cur_iep;
         }else if(splan->tpl_map.size()>4096){
             for(auto it=splan->tpl_map.begin();it!=splan->tpl_map.end();){
@@ -8446,6 +8644,13 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
             memcpy(dst,hit->base_entries.data(),plan.elements*sizeof(DescEntry));
         }
     }
+    if(__builtin_expect(airship_pass_capture,0) && hit){
+        for(size_t i=0;i<nimg;i++){
+            const auto &ie=plan.img_elems[i];
+            if(ie.ns==nvn_stage[0] && ie.binding==24)
+                full_airship_height(*hit->images[i].im,dst[ie.elem_idx].image);
+        }
+    }
     if(!plan.ubo_elems.empty()){
         DESC_SCOPE(BaseTplUbos);
         for(const auto &ue:plan.ubo_elems){
@@ -8499,6 +8704,7 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
             TexelResident *res=(try_tpl_res && bytes<=65536)?DESC_CALL(TexelResidentAcquire, texel_acquire(base,bytes,tf)):nullptr;
             if(res){
                 out.keep(res->buffer);
+                if(__builtin_expect(airship_pass_capture,0))full_airship_texel(te.shader_key,te.binding,res->buffer,res->buffer.offset,base,bytes,tf);
                 if(bt_texel_res_n<16)bt_texel_res_bufs[bt_texel_res_n++]=res->buffer.buffer;
                 if(__builtin_expect(perf_frame_timed,0))texel_frame_keys.insert((base<<12)^bytes);
                 ++texel_binds;++texel_hits;
@@ -8507,11 +8713,13 @@ bool try_base_image_template(Descriptors &out,Commands &commands,LayoutEntry *en
                 any_snap_texel=true;
                 snap_site=4;Buffer b=snapshot(base,bytes,texel_align,false);snap_site=0;
                 out.keep(b);if(__builtin_expect(perf_frame_timed,0))texel_frame_keys.insert((base<<12)^bytes);++texel_binds;
+                if(__builtin_expect(airship_pass_capture,0))full_airship_texel(te.shader_key,te.binding,b,b.offset,base,bytes,tf);
                 bv=resolve_registered_texel_view(*rec,b,b.offset,bytes,tf,tv_ep_snap,false);
             }else{
                 any_snap_texel=true;
                 Buffer *tbuf=nullptr;VkDeviceSize toff=0;bool local_view=false;
                 resolve_uniform_texel_buffer(out,base,bytes,false,te.shader_key,te.st,te.binding,tbuf,toff,&local_view);
+                if(__builtin_expect(airship_pass_capture,0))full_airship_texel(te.shader_key,te.binding,*tbuf,toff,base,bytes,tf);
                 bv=resolve_texel_buffer_view(*tbuf,toff,bytes,tf,local_view);
                 any_slot_local_texel=any_slot_local_texel||local_view;
             }
@@ -8848,6 +9056,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                                 if(desc_memo_recording || push_memo_cap.active){desc_memo_images.push_back({&prefetched_record->texture,im,prefetched_record,prefetched_record->revision});if(push_memo_cap.active)push_memo_cap.img_storage.push_back(0);}
                                 VkDescriptorImageInfo ii{};ii.imageView=rf->view;ii.sampler=b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER?rf->sampler:VK_NULL_HANDLE;ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                                 api_image(*im,ii.imageView);
+                                if(__builtin_expect(airship_pass_capture,0) && st==0 && b.binding==24 && !element)
+                                    full_airship_height(*im,ii);
                                 water_binding_image(out.water,shader.key,st,b.binding,element,*im,ii.imageView);
                                 if(use_push)out.push_data[push_idx++].image=ii;
                                 else{image_infos.push_back(ii);write.pImageInfo=&image_infos.back();}
@@ -8863,6 +9073,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                                 prepare_read(*im,commands.command,true,attachment_barrier_enabled?im->sampled_aspects(it->second.record->has_view?&it->second.record->view:nullptr):0);if(desc_memo_recording || push_memo_cap.active){desc_memo_images.push_back({it->second.tex,im,it->second.record,it->second.revision});if(push_memo_cap.active)push_memo_cap.img_storage.push_back(0);}
                                 VkDescriptorImageInfo ii{};ii.imageView=it->second.view;ii.sampler=b.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER?it->second.sampler:VK_NULL_HANDLE;ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
                                 api_image(*im,ii.imageView);
+                                if(__builtin_expect(airship_pass_capture,0) && st==0 && b.binding==24 && !element)
+                                    full_airship_height(*im,ii);
                                 water_binding_image(out.water,shader.key,st,b.binding,element,*im,ii.imageView);
                                 if(use_push)out.push_data[push_idx++].image=ii;
                                 else{image_infos.push_back(ii);write.pImageInfo=&image_infos.back();}
@@ -8917,6 +9129,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                             water_binding_buffer(out.water,shader.key,st,b.binding,element,res->buffer,res->buffer.offset,texture.L.size,tf);
                             if(probe_is_active())probe_texel_buffer(shader.key,st,b.binding,element,res->buffer,tf,uint64_t(texture.mem),texture.L.size,true);
                             probe_full_buffer(shader.key,st,b.binding,element,res->buffer,res->buffer.offset,texture.L.size,tf,false);
+                            if(__builtin_expect(airship_pass_capture,0))full_airship_texel(shader.key.c_str(),b.binding,res->buffer,res->buffer.offset,uint64_t(texture.mem),texture.L.size,tf);
                             if(fire_trace_active()){if(shader.key=="8b27994fdc0e32c9" && st==0 && b.binding==12 && !element)xbg_logf("FIRE_SOURCE frame=%llu resident=1 guesthash=%llx srchash=%llx",(unsigned long long)stats.presents.load(),(unsigned long long)hash_memory(texture.mem,4096),(unsigned long long)hash_memory(res->buffer.mapped,4096));fire_trace_texel(shader.key,st,b.binding,element,res->buffer,texture.L.size,uint64_t(texture.mem));}}
                         else if(has_pv && honor_frame_texel_memo_enabled && !ab_off("texelframe")){
                             desc_memo_per_frame_texel=true;
@@ -9009,6 +9222,7 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     // #region agent log
                     // Is the buffer the GPU reads the same bytes the guest holds right now? (read-only texel buffers)
                     probe_full_buffer(shader.key,st,b.binding,element,*buf,buf_offset,bytes,tf,b.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+                    if(__builtin_expect(airship_pass_capture,0))full_airship_texel(shader.key.c_str(),b.binding,*buf,buf_offset,base,bytes,tf);
                     water_binding_buffer(out.water,shader.key,st,b.binding,element,*buf,buf_offset,bytes,tf);
                     if(flame_diag_enabled && b.type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && buf->mapped && base && bytes && bytes<=65536){unsigned ci=compute?1:0;const uint8_t *gp=static_cast<const uint8_t*>(buf->mapped)+(buf_offset-buf->offset),*hp=reinterpret_cast<const uint8_t*>(uintptr_t(base));
                         ++fdiag_mm[ci][0];if(gp==hp)++fdiag_mm[ci][1];else if(memcmp(gp,hp,size_t(bytes))!=0){if(!fdiag_mm[ci][2])fdiag_mm[ci][3]=b.binding;++fdiag_mm[ci][2];}}
@@ -9067,6 +9281,8 @@ void descriptors_build(Descriptors &out,Commands &commands,bool compute){CPU_SCO
                     probe_bind(im,registered.has_view?&registered.view:nullptr,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,st,b.binding,ii.imageView,shader.key);
                     probe_full_image(im,ii.imageView,st,b.binding,element,b.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,shader.key);
                     api_image(im,ii.imageView);
+                    if(__builtin_expect(airship_pass_capture,0) && st==0 && b.binding==24 && !element)
+                        full_airship_height(im,ii);
                     water_binding_image(out.water,shader.key,st,b.binding,element,im,ii.imageView);
                     if(probe_full_target())capture_log("FULL_SAMPLER_BIND event=%u stage=%u binding=%u element=%u sampler=%p imageView=%p layout=%u",capture.events,st,b.binding,element,(void*)ii.sampler,(void*)ii.imageView,unsigned(ii.imageLayout));
                     if(use_push)out.push_data[push_idx++].image=ii;
@@ -9859,21 +10075,49 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         for(const auto &a:attributes)capture_log("FULL_ATTRIBUTE event=%u location=%u binding=%u format=%u offset=%u",capture.events,a.location,a.binding,unsigned(a.format),a.offset);
         for(uint32_t bi=0;bi<bindings_count;++bi){const auto &b=bindings_ptr[bi];capture_log("FULL_VERTEX_LAYOUT event=%u binding=%u stride=%u rate=%u",capture.events,b.binding,b.stride,unsigned(b.inputRate));}
         for(const auto &s:stages)capture_log("FULL_PIPELINE_STAGE event=%u stage=%u module=%p",capture.events,unsigned(s.stage),(void*)s.module);
-        XbgPipelineKey definition;
-        if(xbg_graphics_pipeline_key(definition,ci,d.entry->definition.view(),p.definition->view())){
-            const std::string label="full-g"+std::to_string(capture.events)+"-effective-pipeline-key";
-            capture_log("FULL_PIPELINE_KEY event=%u label=%s words=%u actualCreationRequiresApiMatch=1",capture.events,label.c_str(),definition.count);
-            capture.active=true;capture_data(label.c_str(),definition.words,size_t(definition.count)*4);capture.active=false;
-        }else full_missing("pipeline-key","unsupported-definition");
-        for(const auto &v:vertex_buffers)full_capture.buffers.push_back({*v.second,v.second->offset,v.second->size,full_buffer_extent(*v.second),"vertex"+std::to_string(v.first),false});
-        if(ib)full_capture.buffers.push_back({*ib,ib->offset,ib->size,full_buffer_extent(*ib),"index",false});
-        if(gpu_args)full_capture.buffers.push_back({gpu_args->owned->view,gpu_args->offset,20,gpu_args->owned->chunk.size,"indirect",false});
+        if(full_capture.family==airship_buffer_capture){
+            for(const auto &v:vertex_buffers){
+                if(v.first!=1)continue;
+                const auto &buffer=*v.second;
+                const auto &guest=state.vb[1];
+                capture_log("FULL_VERTEX_BIND event=%u binding=1 guest=%#llx guestBytes=%llu buffer=%p offset=%llu",
+                    capture.events,(unsigned long long)guest.address,(unsigned long long)guest.size,
+                    (void*)buffer.buffer,(unsigned long long)buffer.offset);
+                const auto bytes=std::min<size_t>(buffer.size,65536);
+                full_capture.buffers.push_back({buffer,buffer.offset,bytes,full_buffer_extent(buffer),"vertex1",false});
+            }
+            if(full_capture.buffers.empty())full_missing("vertex1","instance-buffer-not-bound");
+        }else{
+            XbgPipelineKey definition;
+            if(xbg_graphics_pipeline_key(definition,ci,d.entry->definition.view(),p.definition->view())){
+                const std::string label="full-g"+std::to_string(capture.events)+"-effective-pipeline-key";
+                capture_log("FULL_PIPELINE_KEY event=%u label=%s words=%u actualCreationRequiresApiMatch=1",capture.events,label.c_str(),definition.count);
+                capture.active=true;capture_data(label.c_str(),definition.words,size_t(definition.count)*4);capture.active=false;
+            }else full_missing("pipeline-key","unsupported-definition");
+            for(const auto &v:vertex_buffers)full_capture.buffers.push_back({*v.second,v.second->offset,v.second->size,full_buffer_extent(*v.second),"vertex"+std::to_string(v.first),false});
+            if(ib)full_capture.buffers.push_back({*ib,ib->offset,ib->size,full_buffer_extent(*ib),"index",false});
+            if(gpu_args)full_capture.buffers.push_back({gpu_args->owned->view,gpu_args->offset,20,gpu_args->owned->chunk.size,"indirect",false});
+        }
         full_before_draw(c.command,p);
     }
     const unsigned water_draw=__builtin_expect(water_ready(), 0)?water_trace_draw_begin(c.command,d.water,count,indexed?unsigned(indexed->instances):instances,draw_base_instance,gpu_args!=nullptr):0;
     VkQueryPool occlusion{};uint32_t occlusion_index=0;const bool counting=state.count_samples && !no_occlusion_queries && !ab_off("occ");
     const bool spell_probe=probe_is_active() && probe.compact && state.shader[4] &&
         (state.shader[4]->key=="c0adc062e4b8e8fa" || state.shader[4]->key=="b7dd0f48aea00196");
+    unsigned terrain_depth_draw=0;
+    unsigned depth_prefix=0;
+    const unsigned airship_request=__builtin_expect(airship_pass_capture,0)?full_capture.attachment_pass:0;
+    if(airship_request>=81 && airship_request<=83 &&
+       count==96 && indexed && state.shader[0] && !state.shader[4] && state.shader[0]->key=="a4554215780cb394"){
+        terrain_depth_draw=++full_capture.terrain_depth_draws;
+        if(airship_request==81 && terrain_depth_draw==1)full_airship_depth_boundary(c.command,p,0);
+    }
+    const bool airship_depth_prefix=airship_request>=100 && !full_capture.depth_prefix_closed && !full_capture.issued &&
+        p.images.size()==1 && state.rt.depth && p.width>=960 && p.height>=500;
+    if(airship_depth_prefix && airship_request<165){
+        depth_prefix=airship_request-100;
+        if(depth_prefix==0)full_airship_depth_boundary(c.command,p,0);
+    }
     const bool new_run=counting && (spell_probe || !occlusion_batch_enabled || ab_off("query") || !open_occlusion.cmd || open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer);
     if(new_run){need(cfg.enabled_core.occlusionQueryPrecise,"Precise samples-passed query disabled");occlusion_query(occlusion,occlusion_index);}   // a new pool ends the pass first
     if(open_pass.cmd!=c.command || open_pass.pass!=p.pass || open_pass.framebuffer!=p.framebuffer){end_open_pass();
@@ -9882,6 +10126,38 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         else begin_pass(p,c);
         open_pass.cmd=c.command;open_pass.pass=p.pass;open_pass.framebuffer=p.framebuffer;set_open_pass_images(p.images);open_pass.depth_attached=state.rt.depth!=nullptr;open_pass.rt=state.rt;open_pass.draws=0;++perf.passes;++slots[slot_index].tl_passes;}
     ++open_pass.draws;
+    if(airship_depth_prefix && open_pass.draws<=80){
+        capture_log("AIRSHIP_PREFIX_DRAW draw=%u ordinal=%llu vs=%s fs=%s indices=%d instances=%u first=%d baseVertex=%d vertex0=%#llx vertexBytes=%llu index=%#llx indexType=%d indirect=%u depth=%u/%u/%u",
+            open_pass.draws,(unsigned long long)stats.draws.load(),state.shader[0]?state.shader[0]->key.c_str():"none",state.shader[4]?state.shader[4]->key.c_str():"none",
+            count,indexed?unsigned(indexed->instances):instances,first,indexed?indexed->base_vertex:0,
+            (unsigned long long)state.vb[0].address,(unsigned long long)state.vb[0].size,
+            indexed?(unsigned long long)indexed->ibuf:0ull,indexed?indexed->itype:-1,unsigned(gpu_args!=nullptr),
+            unsigned(state.ds.dt),unsigned(state.ds.dw),unsigned(state.ds.df));
+        if(state.shader[0] && state.shader[0]->key=="5b9f1e0a7226d10b"){
+            if(airship_request==168 && indexed && ib){
+                full_airship_geometry(*ib,indexed->ibuf,1);
+                for(const auto &vertex:vertex_buffers)
+                    if(vertex.first==0)full_airship_geometry(*vertex.second,state.vb[0].address,0);
+            }
+            // The shader reads the patch table index from b30[0].x.
+            for(const auto &binding:state.shader[0]->bindings){
+                if(binding.source!=XBG_SOURCE_UNIFORM || binding.slot>=16 ||
+                   (binding.binding!=30 && binding.binding!=36))continue;
+                const auto range=state.ub[nvn_stage[0]][binding.slot];
+                uint32_t words[8];
+                if(!range.address || range.size<sizeof(words))continue;
+                memcpy(words,reinterpret_cast<const void*>(range.address),sizeof(words));
+                capture_log("AIRSHIP_PATCH_CONSTANT draw=%u binding=%u address=%#llx words=%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x",
+                    open_pass.draws,binding.binding,(unsigned long long)range.address,
+                    words[0],words[1],words[2],words[3],words[4],words[5],words[6],words[7]);
+            }
+        }
+    }
+    if(__builtin_expect(airship_pass_capture,0) && count==96 && state.shader[0]){
+        const auto &key=state.shader[0]->key;
+        if(key=="a4554215780cb394" && !state.shader[4])airship_pass_terrain|=1u;
+        if(key=="11320c7ea662abd3" && state.shader[4])airship_pass_terrain|=2u;
+    }
     if(state.ds.dt || state.ds.st || state.bounds.enable)open_pass.depth_used=true;
     if(new_run){end_occlusion_query();begin_occlusion_query(c.command,occlusion,occlusion_index);}
     BindCache &bc=bind_cache;if(!bind_cache_enabled || bc.cmd!=c.command || pipeline.transient){bc=BindCache{};bc.cmd=c.command;}
@@ -9931,6 +10207,12 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
         bc.sc_gen=state_sc_gen;bc.sc_w=p.width;bc.sc_h=p.height;bc.sc_ui_uy=ui_uy;bc.sc_ui_vs=ui_vs;bc.sc_moff=g_ui_moff;
     }
     if(probe_full_target())capture_log("FULL_DYNAMIC event=%u viewport=%g/%g/%g/%g/%g/%g scissor=%d/%d/%u/%u",capture.events,viewport.x,viewport.y,viewport.width,viewport.height,viewport.minDepth,viewport.maxDepth,sc.offset.x,sc.offset.y,sc.extent.width,sc.extent.height);
+    if(airship_depth_prefix && airship_request==168 && state.shader[0] && state.shader[0]->key=="5b9f1e0a7226d10b"){
+        capture_log("AIRSHIP_PATCH_PIPELINE ordinal=%llu pipeline=%p shader=%s set=%p push=%u dynamicCount=%zu viewport=%a/%a/%a/%a/%a/%a scissor=%d/%d/%u/%u",
+            (unsigned long long)stats.draws.load(),(void*)pipeline.pipeline,state.shader[0]->identity.c_str(),
+            (void*)d.set,unsigned(d.push_desc),d.dynamic_offsets.size(),viewport.x,viewport.y,viewport.width,
+            viewport.height,viewport.minDepth,viewport.maxDepth,sc.offset.x,sc.offset.y,sc.extent.width,sc.extent.height);
+    }
     for(auto &b:vertex_buffers){VkDeviceSize off=b.second->offset;if(b.first<16 && bc.vb[b.first]==b.second->buffer && bc.vbo[b.first]==off){++binds_skipped;continue;}
         vkCmdBindVertexBuffers(c.command,b.first,1,&b.second->buffer,&off);if(b.first<16){bc.vb[b.first]=b.second->buffer;bc.vbo[b.first]=off;}}
     pass_prof_draw(c.command,pass_draw_state,first,count,indexed,instances,first_instance,gpu_args!=nullptr,viewport,sc);
@@ -9952,6 +10234,10 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
     if(__builtin_expect(water_draw>0, 0))water_trace_draw_end(c.command,water_draw,viewport,sc);
     if(d.needs_writeback() || capture.active){unsigned saved=cur_op;cur_op=62;end_open_pass();full_barrier(c.command);cur_op=saved;VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;vkCmdPipelineBarrier(c.command,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);}
     {DRAW_SCOPE(Writeback);if(capture.active){if(d.needs_writeback())gpu_sync(perf.sync_writeback);d.writeback();}else d.defer_writeback();}stats.draws.fetch_add(1,std::memory_order_relaxed);   // diagnostics only: a seq_cst add (LDADDAL) waits for every earlier store, ~2.7% of the render thread
+    if(terrain_depth_draw && terrain_depth_draw<=2 && airship_request==81+terrain_depth_draw)
+        full_airship_depth_boundary(c.command,p,terrain_depth_draw);
+    if(depth_prefix && !full_capture.depth_prefix_closed && open_pass.draws==depth_prefix)
+        full_airship_depth_boundary(c.command,p,depth_prefix);
     probe_draw_end(p);
     if(capture.active){capture_pass(p);d.capture_read_images();capture.active=false;}
 }
@@ -10310,8 +10596,10 @@ void dispatch(p_dispatch p,uint64_t indirect_address=0){overlay_shadow={};struct
     auto indirect_proof=indirect_template_batch(d,p,gpu_indirect);probe_indirect_template(p);
     const unsigned water_dispatch=water_trace_dispatch_begin(c.command,d.water);
     uint64_t api_dispatch_seq=api_breadcrumb.begin_dispatch(state.shader[5]->key.c_str(),stats.presents.load(),gpu_indirect,indirect.offset,uint32_t(p.x),uint32_t(p.y),uint32_t(p.z));
+    full_dispatch_copies(c.command,false);
     if(gpu_indirect){vkCmdDispatchIndirect(c.command,indirect.buffer,indirect.offset);static unsigned notes=0;if(notes++<8)xbg_logf("NVN GPU indirect dispatch shader=%s address=%#llx sourceSlotSerial=%llu",state.shader[5]->key.c_str(),(unsigned long long)indirect_address,(unsigned long long)indirect_serial);}
     else vkCmdDispatch(c.command,p.x,p.y,p.z);
+    full_dispatch_copies(c.command,true);
     api_breadcrumb.end(api_dispatch_seq,XbgApiBreadcrumb::Dispatch,stats.presents.load(),0);
     water_trace_dispatch_end(c.command,d.water,water_dispatch);
     fire_trace_sort_end(c.command);fire_trace_hist_end(c.command);fire_trace_compute_end(c.command);
@@ -10895,13 +11183,13 @@ void trace_buffer_clear(const p_clear_buf &p){
 // compiles gpu_ordered_buffer_clear alone, so it supplies XBG_NO_INTERVAL_INDEX.
 #ifndef XBG_NO_INTERVAL_INDEX
 static void publish_replaced_writeback(std::vector<PendingWriteback> &list, PendingWriteback *producer) {
+    const uint64_t old_version = producer->version;
     if (&list.back() != producer) {
-        const uint64_t old_version = producer->version;
         PendingWriteback moved = std::move(*producer);
         list.erase(list.begin() + (producer - list.data()));
         list.push_back(std::move(moved));
-        wb_interval_index.erase(old_version, list.back().addr, list.back().bytes);
     }
+    wb_interval_index.erase(old_version, list.back().addr, list.back().bytes);
     list.back().version = ++pending_writeback_version;
     wb_interval_index.insert(list.back().version, list.back().addr, list.back().bytes);
 }
@@ -11845,6 +12133,7 @@ void log_memory_profile_counts(bool include_lifetime){
 }
 void destroy_slots(){
     poolreset::drain();for(auto &s:active_slots())s.reset_queued=false;
+    clear_retired_base_templates();
     for(unsigned i=0;i<kMaxSlots;i++){
         memo_unpin_all(i);
         texel_evict(i,true);
@@ -11886,6 +12175,7 @@ void reclaim_memory_caches(unsigned level, bool preserve_warm = false, bool syst
     // stayed 0). Only a level-2 trim or real system pressure takes the
     // destructive path; a resident warn keeps the cheap cache drops below.
     if (system_pressure || level >= 2) {
+        clear_retired_base_templates();
         for (unsigned i = 0; i < slot_count; ++i)
             memo_unpin_all(i);
     }
@@ -12649,6 +12939,9 @@ vkGetPhysicalDeviceProperties(cfg.physical,&properties);vkGetPhysicalDeviceMemor
      if(q){warp32=fgetc(q)!='0';fclose(q);}else if(const char *e=getenv("DM_GFX_WARP32"))warp32=atoi(e)!=0;
      else if(subgroup.subgroupSize>32)warp32=true;
      xbg_logf("NVN 32-lane warps in wider subgroups=%d subgroup=%u (marker gfx-warp32)",int(warp32),subgroup.subgroupSize);}
+    {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');FILE *q=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-airship-warp32").c_str(),"rb");airship_warp32=true;
+     if(q){airship_warp32=fgetc(q)!='0';fclose(q);}
+     xbg_logf("NVN airship 32-lane correction=%d (marker gfx-airship-warp32)",int(airship_warp32));}
     {std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');
      FILE *marker=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-subgroup-narrow").c_str(),"rb");
      narrow_subgroups=true;
@@ -12689,7 +12982,7 @@ vkGetPhysicalDeviceProperties(cfg.physical,&properties);vkGetPhysicalDeviceMemor
      if(!shader_reuse && !getenv("DM_GFX_SHADER_REUSE")){
          FILE *q=fopen((base+"/gfx-shader-reuse").c_str(),"rb");
          if(q)fclose(q);
-         else if(adreno_inline_compat || quad_derivatives || warp32 || narrow_subgroups || position_precise){
+         else if(adreno_inline_compat || quad_derivatives || warp32 || (airship_warp32 && subgroup.subgroupSize==64 && (properties.vendorID==0x5143 || strstr(properties.deviceName,"Adreno"))) || narrow_subgroups || position_precise){
              shader_reuse=1;warm::keep_rewritten=true;
              xbg_logf("NVN shader reuse enabled for cross-device warm SPIR-V=%d",shader_reuse);
          }
@@ -12841,6 +13134,11 @@ extern "C" void xbg_game_event_read(const void *addr){
 extern "C" void xbg_game_set_push_descriptor(VkBool32 enabled){
     std::lock_guard<std::recursive_mutex> lock(mutex);
     push_descriptor_supported=false;max_push_descriptors=0;pfn_vkCmdPushDescriptorSetWithTemplateKHR=nullptr;
+    // On this driver, the push-template path can drop distant terrain and
+    // nearby geometry. Both reappear with the existing bound-set path.
+    const bool honor_adreno_735_driver=properties.vendorID==0x5143 &&
+        properties.deviceID==0x43030b00 && properties.driverVersion==0x802fa02e;
+    push_descriptor_enabled=!honor_adreno_735_driver;
     if(cfg.shader_directory && cfg.shader_directory[0]){
         std::string dir=cfg.shader_directory;size_t cut=dir.find_last_of('/');
         FILE *m=fopen(((cut==std::string::npos?dir:dir.substr(0,cut))+"/gfx-push-descriptor").c_str(),"rb");
@@ -13078,6 +13376,8 @@ static void xbg_submit_now(int n,const uint64_t *handles){std::lock_guard<std::r
           // same-session A/B cannot afford when the flicker is intermittent; this flips it live so
           // the two answers can be compared inside one run. Devices default it off unless Mali.
           if(!strcmp(tok,"occvisible")){if(bool(v)!=occlusion_force_visible){occlusion_force_visible=v;xbg_logf("LIVE-SET occvisible=%d at present %llu",v,(unsigned long long)pr);}continue;}
+          // occreport: log what each samples-passed report hands the guest (bounded, see write_report).
+          if(!strcmp(tok,"occreport")){if(int(v)!=occreport_diag){occreport_diag=v;occreport_logged=0;occreport_epoch_count=0;xbg_logf("LIVE-SET occreport=%d at present %llu",v,(unsigned long long)pr);}continue;}
           // eqalways: diagnostic only -- see the note at the pipeline build site. Turning it on
           // rewrites every no-write EQUAL comparison to ALWAYS and reports how many pipelines it
           // touched, so a flicker that disappears tells you depth equality was the cause.
@@ -13244,6 +13544,11 @@ extern "C" int xbg_legacy_wait(uint64_t fence,uint64_t timeout){
     }
     if(timeout || legacy_waitall){XTRACE_COUNT("dm-legacy-submitted", submitted);XTRACE_COUNT("dm-legacy-completed", completed.load());}
     if(failed || target_fence>submitted)return 0;if(target_fence<=completed)return 1;
+    // A zero timeout is the guest asking whether the fence is done yet, not asking to make it done.
+    // nvnSyncWait probes with 0 first and only then waits for real, so retiring slots here pays the
+    // whole four-round retire walk on every probe and gains nothing the real wait does not do.
+    // gfx-live-set waitprobe=0 restores the old probing behaviour for an A/B of this alone.
+    if(!timeout && !legacy_waitall && !ab_off("waitprobe"))return 0;
     if(completion_path && deadline.expired())return 0;
     if(!legacy_waitall){
         auto begin=std::chrono::steady_clock::now();
@@ -13435,6 +13740,12 @@ void flame_diag_roi_record(Image &im){
         const uint32_t w=256,h=192;if(im.width<w+8||im.height<h+8)return;fdiag_staging(fdiag_roi_buf,fdiag_roi_mem,fdiag_roi_map,size_t(w)*h*4);
         fdiag_roi_w=w;fdiag_roi_h=h;fdiag_roi_fmt=im.fmt;
         fdiag_roi_x=im.width*3u/5u-w/2;fdiag_roi_y=im.height*4u/7u-h/2;
+        // gfx-flame-roi (marker, "x y w h"): sample a chosen rectangle instead of the fixed flame spot, so a
+        // flicker seen at known screen coordinates can be read back frame by frame on the same present.
+        {static uint32_t rx=0,ry=0,rw=0,rh=0;static bool loaded=false;if(!loaded){loaded=true;
+            FILE *rf=fopen((probe.base+"/gfx-flame-roi").c_str(),"rb");
+            if(rf){unsigned long long a=0,b=0,c=0,d=0;if(fscanf(rf,"%llu %llu %llu %llu",&a,&b,&c,&d)>=4){rx=uint32_t(a);ry=uint32_t(b);rw=uint32_t(c);rh=uint32_t(d);}fclose(rf);}}
+         if(rw && rh && rx+rw<=im.width && ry+rh<=im.height && rw<=1024 && rh<=1024){fdiag_roi_x=rx;fdiag_roi_y=ry;}}
         if(fdiag_roi_x>im.width-w)fdiag_roi_x=im.width-w;if(fdiag_roi_y>im.height-h)fdiag_roi_y=im.height-h;
         VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageOffset={int32_t(fdiag_roi_x),int32_t(fdiag_roi_y),0};region.imageExtent={w,h,1};
         vkCmdCopyImageToBuffer(rc.command,im.image,im.layout,fdiag_roi_buf,1,&region);
@@ -13501,7 +13812,11 @@ void flame_diag_roi_read(){
     // #endregion
 }
 
-static void xbg_present_texture_now(const win_t *window,const tex_t *texture){std::lock_guard<std::recursive_mutex> lock(mutex);maintain_memory_pressure();preflight_cpu_reads();{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");probe_present(im);
+static void xbg_present_texture_now(const win_t *window,const tex_t *texture){
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    maintain_memory_pressure();
+    retire_base_templates_for_present();
+    preflight_cpu_reads();{SiteScope site(SITE_PRESENT);cur_op=61;TimingRoot timing_root;CPU_SCOPE(Other);need(initialized&&cfg.present,"Game presentation callback not installed");uint64_t present_begin=timing_clock();Image &im=get_image(texture,false);need(im.gpu_written,"Game tried to present a texture never rendered");probe_present(im);
     // Stop the uniform fingerprint trace once it has covered the requested number of frames.
     if(ubtrace.on.load(std::memory_order_relaxed)){if(ubtrace.frames>=ubtrace.limit){ubtrace.on.store(false,std::memory_order_relaxed);if(ubtrace.file){fflush(ubtrace.file);fclose(ubtrace.file);ubtrace.file=nullptr;}xbg_logf("LIVE-UBTRACE off after %llu frames",(unsigned long long)ubtrace.frames);}else ++ubtrace.frames;}{CPU_SCOPE(SubPresPrep);Commands c;im.transition(c.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);fire_trace_present(im,c.command);water_trace_present(im,c.command);c.finish();if(flame_diag_enabled)flame_diag_roi_record(im);}
 {CPU_SCOPE(SubPresSubmit);submit_slots(false);if(flame_diag_enabled){gpu_sync(perf.sync_readback);flame_diag_roi_read();}}
@@ -13590,7 +13905,7 @@ const uint64_t adpf_work_start=performance_hint_ext::peek_work_start();const uin
             }
         }
         memset(fdiag_draws,0,sizeof fdiag_draws);memset(fdiag_inst,0,sizeof fdiag_inst);memset(fdiag_binds,0,sizeof fdiag_binds);memset(fdiag_zero,0,sizeof fdiag_zero);memset(fdiag_nz,0,sizeof fdiag_nz);memset(fdiag_sig,0,sizeof fdiag_sig);memset(fdiag_mem,0,sizeof fdiag_mem);memset(fdiag_bytes,0,sizeof fdiag_bytes);fdiag_skip=0;fdiag_state_seen=false;fdiag_c5mask=0;fdiag_c5min=0xffffffffull;fdiag_c5max=0;fdiag_c5n=0;fdiag_tab_n=0;fdiag_ibuf=fdiag_ibytes=0;memset(fdiag_small_mem,0,sizeof fdiag_small_mem);memset(fdiag_small_bytes,0,sizeof fdiag_small_bytes);fdiag_b18=~0u;fdiag_rthash=1469598103934665603ull;fdiag_texhash=0;fdiag_geom_seen=false;memset(fdiag_vb_addr,0,sizeof fdiag_vb_addr);memset(fdiag_vb_size,0,sizeof fdiag_vb_size);memset(fdiag_big_bytes,0,sizeof fdiag_big_bytes);memset(fdiag_big_mem,0,sizeof fdiag_big_mem);memset(fdiag_big_nz,0,sizeof fdiag_big_nz);memset(fdiag_big_pending,0,sizeof fdiag_big_pending);fdiag_img_logged=false;fdiag_ds_tex=nullptr;fdiag_clear_color=fdiag_clear_depth=0;fdiag_clear_dv=-1.f;fdiag_fs_n=0;fdiag_u15w=fdiag_u15x=fdiag_u31w=~0u;fdiag_fetch_n=0;fdiag_fetch_mem=0;fdiag_c1w=fdiag_raw_c5=fdiag_raw_c0=~0u;fdiag_c5s_n=fdiag_w_small=fdiag_w_huge=0;fdiag_b18_mem=fdiag_b18_bytes=fdiag_b18_sig=fdiag_b18_nz=0;memset(fdiag_tb,0,sizeof fdiag_tb);fdiag_b24_dead=fdiag_b24_live=fdiag_b24_best=fdiag_b24_sane=0;fdiag_8b_nt=0;
-    }frame_trace_record(texture->serial,im.last_write,r);if(pass_prof_enabled && stats.presents.load()==pass_prof_draw_frame)xbg_logf("NVN GPASS_DRAW boundary frame=%llu records=%u dropped=%u limit=%u",(unsigned long long)pass_prof_draw_frame,pass_prof_draw_records,pass_prof_draw_dropped,pass_prof_draw_limit);if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);uint64_t total_present_ns=timing_clock()-present_begin;perf.present_cpu_ns+=(total_present_ns>pace_ns?total_present_ns-pace_ns:0);perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");if(capture.trace && stats.presents==capture.frame){capture_log("END frame=%llu events=%u bytes=%llu presentedSerial=%llu image=%p",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes,(unsigned long long)texture->serial,(void*)im.image);fclose(capture.trace);capture.trace=nullptr;capture.active=false;capture.probe=false;capture.full=false;xbg_logf("NVN one-frame capture complete frame=%llu events=%u bytes=%llu",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes);}}timing_boundary();}
+    }frame_trace_record(texture->serial,im.last_write,r);if(pass_prof_enabled && stats.presents.load()==pass_prof_draw_frame)xbg_logf("NVN GPASS_DRAW boundary frame=%llu records=%u dropped=%u limit=%u",(unsigned long long)pass_prof_draw_frame,pass_prof_draw_records,pass_prof_draw_dropped,pass_prof_draw_limit);if(pass_prof_enabled && stats.presents.load()==pass_prof_frame)xbg_logf("NVN GPASS boundary frame=%llu slots=%u skipped_slots=%u reserved_queries=%u max_queries=%u max_slots=%u",(unsigned long long)pass_prof_frame,pass_prof_slots,pass_prof_skipped_slots,pass_prof_queries,pass_prof_query_limit,pass_prof_slot_limit);uint64_t total_present_ns=timing_clock()-present_begin;perf.present_cpu_ns+=(total_present_ns>pace_ns?total_present_ns-pace_ns:0);perf_frame();if(provenance_file && stats.presents.load()>=provenance.target)provenance_close("END");if(capture.output() && stats.presents==capture.frame){capture_log("END frame=%llu events=%u bytes=%llu presentedSerial=%llu image=%p",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes,(unsigned long long)texture->serial,(void*)im.image);capture.close();capture.active=false;capture.probe=false;capture.full=false;xbg_logf("NVN one-frame capture complete frame=%llu events=%u bytes=%llu",(unsigned long long)capture.frame,capture.events,(unsigned long long)capture.bytes);}}timing_boundary();}
 extern "C" void xbg_legacy_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t image){gfx_drain();std::lock_guard<std::recursive_mutex> lock(mutex);preflight_cpu_reads();need(t&&r&&dst,"Invalid ReadTexels arguments");auto found=images.find(t->serial);
     if(found==images.end() && t->d.format==0x12 && t->mem){
         bool gpu_alias=false;
