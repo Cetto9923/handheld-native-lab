@@ -2579,3 +2579,17 @@ pipeline layout 变化 ⇒ **pipeline 被重新创建**（此时 `pipememo` 缓�
 （呼应 L-170，本轮再次踩到同一条）。
 
 **出处**：同上第 42 节。
+
+### L-179 荣耀平板 `sem_chain_enabled` 默认开启导致水都台阶离散双态闪烁与降帧（2026-11-29）
+
+**现象**：荣耀平板 GT Pro（Adreno 735，`FFRS_PROFILE_TABLET=1`）在第 3 章水都奥尔德里昂台阶处出现明显离散双态闪烁（`roi_twostate.py` 测得 `transitions: 9`, `flip_rate: 0.409`, `delta: 12.19`）且帧率跌至 `31–33 FPS`，而 RG477M 同场景无闪烁（`transitions: 2`, `delta: 2.54`）。逐一证伪 `occvisible`、`computebarriernarrow`、`texelnarrow`、`descmemo`、`vcache`、`pushmemo` 与 `setbypass` 后，确认根因为 `xbg_game.cpp` 中 `sem_chain_enabled` 仅在 `tablet` 上默认开启为 `true`。
+
+**处理与规则**：将 `sem_chain_enabled` 默认值改为 `false`（保留 `gfx-sem-chain=1` 标记）。关闭后荣耀水都台阶 `transitions` 降至 `1`（`delta: 0.17`），水都帧率回升至 `49.3–56.7 FPS`，且第 1 章土之神殿与第 5 章飞空艇场景均保持完整无缺。后续禁止在未过双态视频量化与 L-028 四场景视觉回归前为平板重新默认开启 `sem_chain_enabled`。
+
+**出处**：[DUAL-1.2.2-WATER-FLICKER-AND-PERF-20261129.md](results/DUAL-1.2.2-WATER-FLICKER-AND-PERF-20261129.md)。
+
+### L-180 Mali-G615（RG477M）高 draw 场景禁止开启 `splitflush=1`（2026-11-29）
+
+**现象**：在 RG477M 第 5 章飞空艇火山（~1489 draws）场景测试 `splitflush=1`（配合 `gfx-slot-count=32`），帧率由 `22.1–25.3 FPS`（`gpu_ms=23.1–24.1 ms, sync_wb=0–1`）退化至 `14.6–23.8 FPS`（`gpu_ms=25.4–40.6 ms, sync_wb=5–29`），原因系 Mali TBDR 架构下中途刷出 tile buffer 与写回同步剧增。
+
+**出处**：[DUAL-1.2.2-WATER-FLICKER-AND-PERF-20261129.md](results/DUAL-1.2.2-WATER-FLICKER-AND-PERF-20261129.md)。

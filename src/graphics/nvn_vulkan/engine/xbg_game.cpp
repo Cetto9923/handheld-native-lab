@@ -6669,12 +6669,21 @@ Descriptors &acquire_descriptors(){
     Descriptors *d;if(desc_free.empty()){desc_all.push_back(std::make_unique<Descriptors>());d=desc_all.back().get();}else{d=desc_free.back();desc_free.pop_back();}
     return *d;
 }
+void recycle_descriptor_record(Descriptors &d){
+    d.entry=nullptr;d.set=VK_NULL_HANDLE;d.pipeline_layout=VK_NULL_HANDLE;d.push_desc=false;
+    d.push_data.clear();d.dynamic_offsets.clear();d.buffers.clear();d.buffer_views.clear();
+    d.storage.clear();d.written.clear();d.capture_inputs.clear();d.indirect_input.reset();d.water.clear();
+    desc_free.push_back(&d);
+}
 void release_descriptors(Slot &s){
     for(Descriptors *d:s.desc_used){for(auto x:d->buffer_views)vkDestroyBufferView(cfg.device,x,nullptr);
-        d->entry=nullptr;d->set=VK_NULL_HANDLE;d->pipeline_layout=VK_NULL_HANDLE;d->push_desc=false;d->push_data.clear();d->dynamic_offsets.clear();d->buffers.clear();d->buffer_views.clear();d->storage.clear();d->written.clear();d->capture_inputs.clear();d->indirect_input.reset();d->water.clear();
-        desc_free.push_back(d);}
+        recycle_descriptor_record(*d);}
     s.desc_used.clear();
 }
+struct DrawDescriptorScratch {
+    Descriptors *record;
+    ~DrawDescriptorScratch(){if(record)recycle_descriptor_record(*record);}
+};
 // Fast path (iOS: samplers fetched directly instead of re-deriving per draw): raw NVN parameters +
 // view format -> VkSampler, before the full conversion/validation below.
 VkSampler sampler_slow(const samp_par &p,Image &im,VkFormat viewed,bool integer_border);
@@ -7204,8 +7213,15 @@ TexelResident *texel_acquire(uint64_t base,uint64_t bytes,VkFormat fmt){
     // Pending results use the original snapshot path; resident hits must not bypass GPU writes or drain across slots.
     // 任何重叠都算：没有 read_preflight 时，这里可能还有只覆盖一部分范围的待写回。
     // Any overlap counts: without read_preflight a pending writeback can cover only part of the range here.
-    for(auto &w:pending_writebacks)if(xbg_wb_overlaps(base,bytes,w.addr,w.bytes)){++texel_fallbacks;return nullptr;}
-    for(auto &r:pending_reports)if(base<r.addr+16 && base+bytes>r.addr){++texel_fallbacks;return nullptr;}
+    // The range helpers can prove a miss. For possible overlaps, keep the
+    // original scan so a conservative index answer cannot change admission.
+    const bool scan_all=wb_interval_verify_enabled || ab_off("texelresrange");
+    if(scan_all || pending_wb_may_overlap(base,bytes)){
+        for(const auto &w:pending_writebacks)if(xbg_wb_overlaps(base,bytes,w.addr,w.bytes)){++texel_fallbacks;return nullptr;}
+    }
+    if(scan_all || pending_rep_may_overlap(base,bytes)){
+        for(const auto &r:pending_reports)if(base<r.addr+sizeof(NVNcounterData) && base+bytes>r.addr){++texel_fallbacks;return nullptr;}
+    }
     for(auto *list:{&pending_events,&recording_events})for(auto &e:*list)if(base<e.addr+4 && base+bytes>e.addr){++texel_fallbacks;return nullptr;}
     unsigned si=slot_index;need(slots[si].recording && !slots[si].pending,"Texel resident requires a retired recording slot");
     if(!texel_arena[si].chunk_bytes_override){texel_arena[si].chunk_bytes_override=512ull*1024;texel_arena[si].keep_chunks=1;}
@@ -9840,7 +9856,18 @@ void draw(int prim,int first,int count,const p_draw_idx *indexed,uint32_t instan
             if(splitflush_splits<=8)xbg_logf("NVN splitflush frame=%llu turn=%u draws=%u att=%zu held=%zu next_slot=%u",(unsigned long long)split_frame,splitflush_turns-1,split_draws,split_att,held.size(),slot_index);
         }
     }
-    uint64_t draw_serial=slot_serial;Commands c(true);Descriptors &d=acquire_descriptors();preparing_draw_descriptors=true;descriptors(d,c,false);preparing_draw_descriptors=false;if(slot_serial!=draw_serial || slots[slot_index].cmd!=c.command)c.command=recording_slot().cmd;recording_slot().desc_used.push_back(&d);fire_trace_draw_end();for(auto *im:storage_rg16_images)need(std::find(sampled_rg16_images.begin(),sampled_rg16_images.end(),im)==sampled_rg16_images.end(),"RG16 same-draw sampled/storage feedback requires explicit supported subresource semantics");Pass p_storage;Pass &p=*create_pass_ptr(p_storage,c);
+    uint64_t draw_serial=slot_serial;Commands c(true);Descriptors &d=acquire_descriptors();
+    preparing_draw_descriptors=true;descriptors(d,c,false);preparing_draw_descriptors=false;
+    if(slot_serial!=draw_serial || slots[slot_index].cmd!=c.command)c.command=recording_slot().cmd;
+    // Bound read-only draws keep their Vulkan sets and buffers in the owning
+    // slot. This record only holds host arguments used while recording the draw.
+    const bool reuse_record=!d.push_desc && d.buffer_views.empty() && d.written.empty() &&
+        !d.indirect_input && d.capture_inputs.empty() && !capture.active && !capture.probe &&
+        !provenance_file && !ab_off("descscratch");
+    DrawDescriptorScratch scratch{reuse_record?&d:nullptr};
+    Slot &descriptor_slot=recording_slot();
+    if(!reuse_record)descriptor_slot.desc_used.push_back(&d);
+    fire_trace_draw_end();for(auto *im:storage_rg16_images)need(std::find(sampled_rg16_images.begin(),sampled_rg16_images.end(),im)==sampled_rg16_images.end(),"RG16 same-draw sampled/storage feedback requires explicit supported subresource semantics");Pass p_storage;Pass &p=*create_pass_ptr(p_storage,c);
     PipelineLease pipeline;
     static std::vector<VkVertexInputBindingDescription> bindings;
     const VkVertexInputBindingDescription *bindings_ptr=bindings.data();
@@ -13026,9 +13053,12 @@ vkGetPhysicalDeviceProperties(cfg.physical,&properties);vkGetPhysicalDeviceMemor
          sem_chain_enabled=fgetc(sc)!='0';
          fclose(sc);
      }else{
-         sem_chain_enabled=tablet;
+         // Single-queue Vulkan submissions are already FIFO-ordered. Chaining per-submit
+         // semaphores on Adreno 735 (Honor tablet profile) caused Chapter 3 Water Capital
+         // stair/cobblestone two-state flicker and cost ~8 FPS; keep off by default.
+         sem_chain_enabled=false;
      }
-     xbg_logf("NVN submission semaphore chaining=%d (marker gfx-sem-chain, tablet_default=%d)",int(sem_chain_enabled),int(tablet));
+     xbg_logf("NVN submission semaphore chaining=%d (marker gfx-sem-chain, tablet_default=0)",int(sem_chain_enabled));
      if(submit_sem_inited && cfg.device){
          for(unsigned i=0;i<kMaxSlots;i++){
              if(submit_semaphores[i]!=VK_NULL_HANDLE)vkDestroySemaphore(cfg.device,submit_semaphores[i],nullptr);

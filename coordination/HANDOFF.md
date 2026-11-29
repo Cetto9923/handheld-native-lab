@@ -1,3 +1,10 @@
+# 2026-11-29 双机 v1.2.2 水都台阶闪烁修复与帧率优化交付
+
+基于候选 46 精确源码基线（`9883ca0`，隔离工作树 `.local/worktrees/T-122-flicker-perf`，分支 `task/T-122-flicker-perf`）完成 **v1.2.2**（`versionCode=202`，`FFRS-1.2.2-universal.apk`，SHA-256 `49b131bc917580db7e4133c399a1df03cb5460a0c6752f19938f1b1407f38164`）双机构建与实机验收：
+- **闪烁根因修复**（[xbg_game.cpp](src/graphics/nvn_vulkan/engine/xbg_game.cpp)）：定位并关闭 `FFRS_PROFILE_TABLET` 下默认开启的 `sem_chain_enabled`（改为默认 `false`，保留 `gfx-sem-chain=1` 开关）。荣耀第 3 章水都台阶由 `transitions: 9` / `flip_rate: 0.409` / `31–33 FPS` 恢复至 `transitions: 1`（0 闪烁）与 `49.5–51.0 FPS`（无录屏 `49.3–56.7 FPS`）。
+- **帧率优化与证伪**：合入 `candidate47-48-experiments.patch`（`DrawDescriptorScratch` 只读即时复用 + `texel_acquire` 重叠优化）；保留荣耀 `prime` 亲和性；证伪并拒绝 RG477M `splitflush=1`（Mali TBDR 退化）。
+- **双机 L-028 视觉与稳定性复核**：荣耀（第 1 章土之神殿 `53.9 FPS`、第 3 章水都 0 闪烁 `49.5–51.0 FPS`、第 4 章兵器工厂 `41.9–59.9 FPS`、第 5 章飞空艇 `59.9 FPS`）与 RG477M（第 1 章土之神殿 `52.9 FPS`、第 3 章水都 0 闪烁 `std=0.02`、第 4 章兵器工厂 `58.4–60.3 FPS`、第 5 章飞空艇火山 `submit_cpu_ms` 降至 `25.0–29.5 ms` / 最高 `27.0 FPS`）全部画面正常，`logcat -d` 崩溃数为 `0`。详见 [DUAL-1.2.2-WATER-FLICKER-AND-PERF-20261129.md](coordination/results/DUAL-1.2.2-WATER-FLICKER-AND-PERF-20261129.md)。
+
 # 2026-11-25 荣耀平板 GT Pro Stage D1–D4（v1.1.0 修复洞窟半屏闪烁）交付
 
 针对用户反馈洞窟路段左右移动出现右半屏模糊棕橙色隔帧闪烁（`SVID_20261125_132554_1.mp4` 实测 `122–161` 次隔帧突变，`v1.0.79` 同点 `0` 次），经二分排查后撤回 `SnapFlatTable`（恢复 `SnapMap`）、`resolve_slot_writebacks` 批量失效（恢复逐条失效）及无开关 `fast_texel_vk` / `last_bv` / 直通 `snapshot`：
